@@ -10,7 +10,7 @@
 
 ## 核心亮点
 
-- **三位一体运行形态**：支持前台 60fps 沉浸式播放、游戏过程中 Atmosphère 后台持续听歌（独立调节音乐与游戏混音音量），以及 Tesla / Ultrahand 游戏内侧边控台与顶部/底部透明悬浮歌词条。
+- **三位一体运行形态**：支持前台 60fps 沉浸式播放、游戏过程中 Atmosphère 后台持续听歌（独立调节音乐与游戏混音音量），以及 Tesla / Ultrahand 游戏内侧边控台（支持 48×48 圆角专辑封面与随封面平滑变化的动态主题配色）。
 - **零后端四大直连音源**：支持 **本地 SD 曲库**、**网易云音乐**、**QQ 音乐** 与 **Navidrome / OpenSubsonic**，全部协议加解密与扫码鉴权均在 Switch 本机完成，无需部署中转服务器。
 - **全格式逐字歌词体系**：原生解析 **AMLL TTML / 网易云 YRC / QQ QRC / Enhanced LRC / LRC**，自动通过 **AMLL TTML DB** 补全逐字时间轴、翻译、罗马音与左右对唱分轨。
 - **沉浸式 OpenGL 舞台与交互**：内建 8 套 Folia 经典全屏歌词舞台主题、4 套无分支优化的 OpenGL 3.30 动态背景着色器、封面 6 桶 Median-cut 实时取色、日/夜双配色体系、3D CoverFlow 封面流、共享元素转场动画与 Switch 风格程序化交互音效。
@@ -32,7 +32,7 @@ flowchart TB
         Sources["四大音源适配器<br/>Local / Netease / QQ / Navidrome"]
         Lyrics["歌词与视觉算法<br/>TTML/YRC/QRC/LRC · AMLL · Median-cut"]
         AudioDSP["音频算法与安全<br/>10段EQ / 混响 / FFT · AES-256-GCM 保险箱"]
-        Proto["IPC 协议定义<br/>bg_ipc.hpp (folia:bg, 20 条命令)"]
+        Proto["IPC 协议定义<br/>bg_ipc.hpp (folia:bg, IPC v2)"]
     end
 
     subgraph App["app/ 前台主程序 — FoliaNX.nro"]
@@ -49,8 +49,7 @@ flowchart TB
     end
 
     subgraph Ovl["overlay/ 游戏内浮层 — FoliaNX.ovl"]
-        OvlPanel["侧边控制面板 (448x720)<br/>切歌 / 进度 / 音乐&游戏双音量 / 循环 / 本地库"]
-        OvlLyric["透明悬浮歌词条 (1280x128)<br/>顶部/底部切换 · 透传手柄给游戏 · 双击返回"]
+        OvlPanel["侧边控制面板 (448x720)<br/>48x48 圆角封面 · 动态配色 · 播控 / 双音量 / 循环 / 本地库"]
     end
 
     Storage[("SD 卡持久化<br/>vault.fnx (AES-256-GCM)<br/>bg_state.json · sdmc:/music")]
@@ -73,20 +72,20 @@ flowchart TB
 2. **后台音频系统模块 `folia-sys` / `exefs.nsp`（`sysmodule/`）**
    - 无头系统进程（`AppletType_None`），运行于 **CPU Core 3**，采用固定 **3.0 MiB 静态堆** 以严格契合 Atmosphère 系统内存池预算，零依赖 FFmpeg / libcurl / Borealis。
    - **轻量网络栈（`SwitchNativeHttpClient`）**：懒初始化精简 BSD Socket（约 400 KiB 传输缓冲）并直接复用 Horizon OS 系统 `ssl` 服务（支持 TLS 1.0–1.3、HTTP/1.1、`chunked`、3xx 重定向与流式回调），进程内零 TLS 内存占用。
-   - **轻量音频引擎（`BgAudioEngine`）**：集成单头文件 `dr_mp3` / `dr_flac` / `dr_wav` / `stb_vorbis`，魔数探测格式，支持本地文件与 **96 KiB HTTP Range** 分块流式播放（休眠唤醒或网络抖动自动重试），线性重采样至 48kHz 立体声并通过双缓冲（2048 帧 ≈ 42.7ms）输出至 Horizon OS `audout`。遇到 Navidrome 原始流返回 `m4a/aac/alac/opus` 时，自动切换服务端 320kbps MP3 转码流保证可播性。
-   - **前景游戏音量独立调节**：每 1.5 秒通过 `pmdmntGetApplicationProcessId` 获取当前前景游戏 PID，采用短连接调用 `aud:a`（HOS ≥ 11.0.0）或 `audout:a`（旧固件）调节游戏主音量，避免长期独占单客户端音频控制服务。
-   - **断点状态持久化**：播放队列（上限 256 首）、音乐/游戏音量、循环模式及悬浮歌词位置自动写入 `sdmc:/switch/FoliaNX/bg_state.json`。
+   - **轻量音频引擎（`BgAudioEngine`）**：集成单头文件 `dr_mp3` / `dr_flac` / `dr_wav` / `stb_vorbis`，魔数探测格式；采用 **单连接持续流式异步预读（512 KiB 环形缓冲）** 与 **4×4096 帧 `audout` 硬件缓冲**，音频线程提权至优先级 32 并启用 `-O2` 编译，消除在线与本地播放卡顿。遇到 Navidrome 原始流返回 `m4a/aac/alac/opus` 时，自动切换服务端 320kbps MP3 转码流保证可播性。
+   - **前景游戏音量独立调节**：剥离至独立低优先级工作线程，通过 `pmdmntGetApplicationProcessId` 获取当前前景游戏 PID，采用短连接调用 `aud:a`（HOS ≥ 11.0.0）或 `audout:a`（旧固件）调节游戏主音量，避免影响音频线程或长期独占单客户端音频控制服务。
+   - **断点状态持久化**：播放队列（上限 256 首）、音乐/游戏音量与循环模式自动写入 `sdmc:/switch/FoliaNX/bg_state.json`。
 3. **游戏内浮层 `FoliaNX.ovl`（`overlay/`）**
-   - 基于内置 `libtesla`（含 Ultrahand 动态图层扩展），30fps RGBA4444 轻量软绘。
-   - 提供 **448×720 侧边控制面板** 与 **1280×128 顶部/底部全宽透明悬浮歌词条** 双视图；悬浮歌词模式通过 `reconfigureLayer` 重置图层并调用 `tsl::hlp::requestForeground(false)` 将手柄输入完全交还游戏，触屏双击歌词区域即可返回面板。
+   - 基于内置 `libtesla`，30fps RGBA4444 轻量软绘，遵循标准单图层模式确保虚拟系统（emuMMC）高稳定性。
+   - 提供 **448×720 侧边控制面板**，经 IPC v2 接收 **48×48 专辑封面缩略图与封面主题色**，进度条、播放/暂停按钮与音乐音量条随当前封面色动态平滑过渡。
 
 ### 进程间通信（CMIF / HIPC）
 
 定义于 `core/include/folia/bg_ipc.hpp`，通过 Nintendo Switch 原生 `smRegisterService` / `svcReplyAndReceive` 实现：
 
-- **Title ID**：`0x42000000000F011A`｜**服务名**：`folia:bg`｜**协议版本**：`1`｜**最大并发会话**：`4`
-- **共享状态快照 `BgStatus`**：固定尺寸 POD 结构（`HipcMapAlias | Out` 传输），同步播放状态、循环模式、音源/音质、悬浮歌词位置、进度/总时长、音乐/游戏音量、**四路实时音频能量（`bass/mid/high/rms`，供前台舞台同步律动）**、曲目元数据及实时三行歌词（当前句 / 翻译 / 下一句）。
-- **20 条控制指令（`BgCmdId 0..19`）**：涵盖版本/状态查询（`GetApiVersion`、`GetStatus`）、JSON 队列读写（`SetQueueJson` / `GetQueueJson`，支持最高 512 KiB / 256 首曲目）、播控（`PlayPause`、`SetPaused`、`Stop`、`NextTrack`、`PrevTrack`、`PlayIndex`、`SeekSeconds`）、混音与偏好（`SetMusicVolume`、`SetGameVolume`、`SetLoopMode`、`SetLyricPosition`、`SetAudioQuality`、`SetLyricOffsetMs`）以及维护指令（`ReloadVault`、`LoadLocalLibraryAndPlay`、`QuitService`）。
+- **Title ID**：`0x42000000000F011A`｜**服务名**：`folia:bg`｜**协议版本**：`2`｜**最大并发会话**：`4`
+- **共享状态快照 `BgStatus`**：固定尺寸 POD 结构（`HipcMapAlias | Out` 传输），同步播放状态、循环模式、音源/音质、进度/总时长、音乐/游戏音量、**四路实时音频能量（`bass/mid/high/rms`，供前台舞台同步律动）**、曲目元数据、封面主题色与缩略图数据及实时歌词行。
+- **核心控制指令（`BgCmdId`）**：涵盖版本/状态查询（`GetApiVersion`、`GetStatus`）、JSON 队列读写（`SetQueueJson` / `GetQueueJson`，支持最高 512 KiB / 256 首曲目）、封面缩略图读取、播控（`PlayPause`、`SetPaused`、`Stop`、`NextTrack`、`PrevTrack`、`PlayIndex`、`SeekSeconds`）、混音与偏好（`SetMusicVolume`、`SetGameVolume`、`SetLoopMode`、`SetAudioQuality`、`SetLyricOffsetMs`）以及维护指令（`ReloadVault`、`LoadLocalLibraryAndPlay`、`QuitService`）。
 
 ### 前台音频与 OpenGL 渲染管线
 
@@ -162,8 +161,7 @@ flowchart TB
 
 ### 游戏内浮层（`FoliaNX.ovl`）
 
-- **侧边控制面板**：`↑/↓` 切换功能区（播控 / 悬浮歌词 / 音乐音量 / 游戏音量 / 循环模式 / 载入本地曲库），`←/→` 选按钮、快进退 10 秒、按 5% 调音量或切选项，`A` 确认/开启悬浮歌词，`X` 快捷下一首，`Y` 在进度条与按钮间切换，`B` 返回；亦支持直接触屏点击与拖拽。
-- **游戏内悬浮歌词条**：开启后手柄控制自动交还游戏，**触屏双击歌词条**即可返回控制面板。
+- **侧边控制面板**：显示 48×48 圆角专辑封面与封面动态主题色；`↑/↓` 切换功能区（播控 / 音乐音量 / 游戏音量 / 循环模式 / 载入本地曲库），`←/→` 选按钮、快进退 10 秒、按 5% 调音量或切选项，`A` 确认，`X` 快捷下一首，`Y` 在进度条与按钮间切换，`B` 返回；亦支持直接触屏点击与拖拽。
 
 ---
 
@@ -300,9 +298,9 @@ sdmc:/
 │   │   ├── FoliaNX.nro          # 前台主程序
 │   │   ├── licenses/            # 第三方开源许可证
 │   │   ├── vault.fnx            # [运行期生成] AES-256-GCM 加密凭据与偏好设置
-│   │   └── bg_state.json        # [运行期生成] 后台队列、混音音量与歌词位置状态
+│   │   └── bg_state.json        # [运行期生成] 后台队列、混音音量与循环模式状态
 │   └── .overlays/
-│       └── FoliaNX.ovl          # Tesla / Ultrahand 游戏内控制面板与悬浮歌词条
+│       └── FoliaNX.ovl          # Tesla / Ultrahand 游戏内侧边控制浮层
 ├── atmosphere/
 │   └── contents/
 │       └── 42000000000F011A/    # folia-sys 后台音频系统模块
