@@ -1,0 +1,17 @@
+build/
+build-host/
+build-switch/
+dist/
+**/__pycache__/
+*.pyc
+*.nro
+*.nro*
+*.nacp
+*.elf
+*.ovl
+*.nsp
+*.map
+*.o
+*.d
+.DS_Store
+Thumbs.db
