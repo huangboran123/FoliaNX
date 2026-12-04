@@ -1,5 +1,9 @@
 # FoliaNX — 辞曲新境 · Nintendo Switch 原生音乐平台
 
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Nintendo%20Switch-E60012.svg)](https://github.com/huangboran123/FoliaNX/releases)
+[![Release](https://img.shields.io/github/v/release/huangboran123/FoliaNX)](https://github.com/huangboran123/FoliaNX/releases/latest)
+
 面向 Nintendo Switch（Atmosphère / hbmenu）的原生多音源沉浸式歌词音乐播放器。项目以开源作品 [Folia (`chthollyphile/folia-major`)](https://github.com/chthollyphile/folia-major) 为视觉与交互蓝本，遵循 **零自建后端、Switch 本机直连** 原则，使用 C++17 从零重构为包含 **前台主程序 (`FoliaNX.nro`) + 后台音频系统模块 (`folia-sys` / `exefs.nsp`) + 游戏内浮层 (`FoliaNX.ovl`)** 的完整三位一体方案。
 
 ---
@@ -317,11 +321,12 @@ sdmc:/
 
 ---
 
-## 隐私、合规与免责声明
+## 开源协议、隐私与免责声明
 
-- 本项目为纯本地客户端，所有在线音源请求均由 Switch 直接与对应平台官方接口或用户自建 Navidrome 通信，不经任何第三方中转服务器；个人登录凭据仅加密存放于本机 SD 卡的 `vault.fnx`。
-- 本项目仅供个人学习、研究与自用，请遵守各音乐平台服务条款与当地版权法规，切勿用于任何商业用途或绕过付费版权限制。
-- 仓库及发布包中所使用的第三方开源组件均遵守各自原许可证（详见 `third_party/` 与发布包内 `licenses/` 目录）。
+- **开源协议**：本项目基于 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 开源（完整兼容内置 `libtesla` 的 GPL-2.0+、前台链接的 `borealis` / `mbedTLS` Apache-2.0 及 `FFmpeg` 依赖）。
+- **隐私安全**：本项目为纯本地客户端，所有在线音源请求均由 Switch 直接与对应平台官方接口或用户自建 Navidrome 通信，不经任何第三方中转服务器；个人登录凭据仅加密存放于本机 SD 卡的 `vault.fnx`。
+- **合规与免责**：本项目仅供个人学习、研究与自用，请遵守各音乐平台服务条款与当地版权法规，切勿用于任何商业用途或绕过付费版权限制。
+- **第三方许可证**：仓库及发布包中所使用的第三方开源组件均遵守各自原许可证（详见 `third_party/` 与发布包内 `licenses/` 目录）。
 
 ---
 
