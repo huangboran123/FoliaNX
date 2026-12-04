@@ -43,6 +43,7 @@ public:
     void shutdown();
 
     void fillStatus(BgStatus& out) const;
+    bool copyCoverArt(std::uint8_t* dstRgba, std::size_t dstSize, std::uint32_t& outRev) const;
     bool setQueueFromJson(const std::string& jsonUtf8, std::uint32_t startIndex, bool autoPlay);
     std::string exportQueueJson() const;
 
@@ -75,6 +76,7 @@ private:
     void loadBgState();
     void saveBgState();
     void resolveAndStartTrack(const Track& track, std::uint64_t gen);
+    void fetchCoverAndExtractColor(const Track& track, std::uint64_t gen);
 
     std::shared_ptr<SwitchNativeHttpClient> http_;
     std::shared_ptr<AmllLyricProvider> amll_;
@@ -90,13 +92,23 @@ private:
     int queueIndex_ = -1;
     std::uint32_t queueRevision_ = 1;
     StreamInfo currentStream_;
-    LyricDocument currentLyrics_;
     std::string statusMessage_ = "就绪 · 可在前台点歌或载入本地曲库";
 
+    std::uint32_t coverRevision_ = 0;
+    bool hasCoverArt_ = false;
+    std::uint8_t accentR_ = 0;
+    std::uint8_t accentG_ = 0;
+    std::uint8_t accentB_ = 0;
+    std::uint8_t accentSubR_ = 0;
+    std::uint8_t accentSubG_ = 0;
+    std::uint8_t accentSubB_ = 0;
+    std::vector<std::uint8_t> coverRgba_;
+
     BgLoopMode loopMode_ = BgLoopMode::All;
-    BgLyricPosition lyricPosition_ = BgLyricPosition::Top;
     AudioQuality preferredQuality_ = AudioQuality::ExHigh;
     std::int32_t lyricOffsetMs_ = 0;
+    std::atomic<bool> gameVolWake_{true};
+    std::atomic<bool> stateSaveDirty_{false};
 
     std::atomic<std::uint64_t> playGen_{0};
     std::atomic<bool> stopping_{false};

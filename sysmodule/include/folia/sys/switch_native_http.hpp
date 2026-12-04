@@ -25,11 +25,20 @@ public:
         const HttpRequest& request,
         std::function<bool(const std::uint8_t* data, std::size_t size)> onChunk) override;
 
+    // Extended streaming GET that reports HTTP status + Content-Length / total Range size
+    // immediately after response headers arrive (before body streaming starts), enabling
+    // single-connection continuous audio streaming with zero per-chunk reconnects.
+    HttpResponse streamGetWithMeta(
+        const HttpRequest& request,
+        std::function<bool(int statusCode, std::int64_t contentLength, std::int64_t totalRangeSize)> onHeaders,
+        std::function<bool(const std::uint8_t* data, std::size_t size)> onChunk);
+
 private:
     bool ensureNetworkReady();
 
     HttpResponse execute(
         const HttpRequest& request,
+        std::function<bool(int statusCode, std::int64_t contentLength, std::int64_t totalRangeSize)> onHeaders,
         std::function<bool(const std::uint8_t* data, std::size_t size)> onChunk);
 
     struct Impl;

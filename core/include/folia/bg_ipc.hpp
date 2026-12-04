@@ -14,7 +14,11 @@ namespace folia {
 
 constexpr const char* kBgServiceName = "folia:bg";
 constexpr std::uint64_t kBgTitleId = 0x42000000000F011AULL;
-constexpr std::uint32_t kBgIpcVersion = 1;
+constexpr std::uint32_t kBgIpcVersion = 2;
+
+// Compact 48x48 RGBA8888 album cover thumbnail transferred to FoliaNX.ovl on track change (9,216 bytes)
+constexpr std::uint32_t kBgCoverDim = 48;
+constexpr std::size_t kBgCoverBytes = static_cast<std::size_t>(kBgCoverDim) * kBgCoverDim * 4;
 
 enum class BgPlayState : std::uint8_t {
     Idle = 0,
@@ -66,21 +70,31 @@ enum class BgCmdId : std::uint32_t {
     LoadLocalLibraryAndPlay = 17,
     GetQueueJson           = 18,
     QuitService            = 19,
+    GetCoverArt            = 20,
 };
 
 // Fixed-size POD status payload shared across folia-sys, FoliaNX.ovl, and FoliaNX.nro.
 struct BgStatus {
     std::uint32_t version = kBgIpcVersion;
     std::uint32_t queueRevision = 0;
+    std::uint32_t coverRevision = 0;
 
     std::uint8_t playState = 0;          // BgPlayState
     std::uint8_t loopMode = 0;           // BgLoopMode
     std::uint8_t sourceId = 0;           // SourceId (0=Local,1=Netease,2=QQ,3=Navidrome)
     std::uint8_t audioQuality = 2;       // AudioQuality
-    std::uint8_t lyricPosition = 1;      // BgLyricPosition (0=Hidden,1=Top,2=Bottom)
     std::uint8_t gameAudioAvailable = 0; // 1 if aud:a game volume control succeeded
     std::uint8_t isTrial = 0;
+    std::uint8_t hasCoverArt = 0;        // 1 if 48x48 RGBA cover thumbnail is ready via GetCoverArt
+    std::uint8_t accentR = 0;            // Dominant cover accent RGB (0..255) for overlay progress/play UI
+    std::uint8_t accentG = 0;
+    std::uint8_t accentB = 0;
+    std::uint8_t accentSubR = 0;         // Secondary cover highlight RGB (0..255) for rings/glows
+    std::uint8_t accentSubG = 0;
+    std::uint8_t accentSubB = 0;
     std::uint8_t reserved0 = 0;
+    std::uint8_t reserved1 = 0;
+    std::uint8_t reserved2 = 0;
 
     std::int32_t queueIndex = -1;
     std::int32_t queueCount = 0;
@@ -102,9 +116,6 @@ struct BgStatus {
     char artist[192]{};
     char album[128]{};
     char coverUrl[256]{};
-    char currentLyric[256]{};
-    char currentLyricTrans[256]{};
-    char nextLyric[256]{};
     char statusMessage[160]{};
 };
 
@@ -248,6 +259,32 @@ public:
         return true;
 #else
         (void)outJson; (void)maxBytes;
+        return false;
+#endif
+    }
+
+    bool getCoverArt(std::uint8_t* dstRgba, std::size_t dstSize, std::uint32_t& outRev, bool& outHasCover) {
+        outRev = 0;
+        outHasCover = false;
+#if defined(__SWITCH__)
+        if (!connected_ || !dstRgba || dstSize < kBgCoverBytes) return false;
+        struct {
+            std::uint32_t rev;
+            std::uint32_t hasCover;
+        } out{};
+        Result rc = serviceDispatchOut(&srv_, static_cast<std::uint32_t>(BgCmdId::GetCoverArt), out,
+            .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
+            .buffers = { { dstRgba, kBgCoverBytes } },
+        );
+        if (R_FAILED(rc)) {
+            handleTransportError(rc);
+            return false;
+        }
+        outRev = out.rev;
+        outHasCover = (out.hasCover != 0);
+        return true;
+#else
+        (void)dstRgba; (void)dstSize;
         return false;
 #endif
     }

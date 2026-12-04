@@ -1768,9 +1768,8 @@ void FoliaRootView::activateSettingsAction(int category, int actionIdx) {
     else if (actionIdx == 3) { app_.toggleDaylightMode(); app_.playUiSound(UiSound::Click); }
     else if (actionIdx == 4) { app_.toggleUiSound(); }
     else if (actionIdx == 5) {
-        if (app_.isBgSysmoduleConnected()) {
-            app_.cycleBgLyricPosition();
-            app_.playUiSound(UiSound::SliderTick);
+        if (app_.reconnectBgSysmodule()) {
+            app_.playUiSound(UiSound::Click);
         } else {
             app_.playUiSound(UiSound::FocusError);
         }
@@ -1972,15 +1971,15 @@ void FoliaRootView::drawSettingsSurface(NVGcontext* vg, float width, float heigh
         };
     } else {
         const std::string bgRowVal = app_.isBgSysmoduleConnected()
-            ? (std::string("已连接 · 悬浮歌词: ") + bgLyricPositionLabel(app_.bgLyricPosition()))
-            : "未启用 (Ultrahand 开启)";
+            ? "已连接 · 四源后台续播就绪"
+            : "未启用 (按 A 重试连接)";
         actions = {
             {"偏好在线音质", audioQualityLabel(app_.preferredQuality()), false},
             {"歌词舞台主题风格", visualizerStyleName(app_.visualizerStyle()), false},
             {"动态流体背景着色器", backgroundStyleName(app_.backgroundStyle()), false},
             {"日间 / 夜间配色模式", app_.isDaylightMode() ? "日间柔光" : "深邃暗夜", false},
             {"按键交互音效", app_.isUiSoundEnabled() ? "开启 (Switch 风格)" : "关闭", false},
-            {"后台播放与悬浮歌词", bgRowVal, false},
+            {"后台播放模块 (folia-sys)", bgRowVal, false},
             {"重新扫描本地 SD 卡曲库", "sdmc:/music", true},
         };
     }

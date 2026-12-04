@@ -638,27 +638,26 @@ void FoliaAppController::adjustMasterVolume(float delta) {
     audio_.setDspParams(dsp);
 }
 
-BgLyricPosition FoliaAppController::bgLyricPosition() const {
-    return static_cast<BgLyricPosition>(std::clamp<int>(bgStatus_.lyricPosition, 0, 2));
-}
-
-void FoliaAppController::cycleBgLyricPosition() {
-    if (!bgConnected_) return;
-    static constexpr BgLyricPosition kOrder[3] = {
-        BgLyricPosition::Top,
-        BgLyricPosition::Bottom,
-        BgLyricPosition::Hidden,
-    };
-    int cur = 0;
-    for (int i = 0; i < 3; ++i) {
-        if (static_cast<std::uint8_t>(kOrder[i]) == bgStatus_.lyricPosition) {
-            cur = i;
-            break;
-        }
+bool FoliaAppController::reconnectBgSysmodule() {
+    if (bgConnected_) {
+        bgClient_.reloadVault();
+        bgClient_.setAudioQuality(static_cast<std::uint32_t>(preferredQuality_));
+        bgPollTimer_ = 0.12f;
+        return true;
     }
-    const auto next = kOrder[(cur + 1) % 3];
-    bgStatus_.lyricPosition = static_cast<std::uint8_t>(next);
-    bgClient_.setLyricPosition(next);
+    bgConnected_ = bgClient_.connect();
+    if (bgConnected_) {
+        audio_.stop();
+        if (bgClient_.getStatus(bgStatus_)) {
+            bgSmoothPosSec_ = bgStatus_.positionSec;
+            loopMode_ = static_cast<LoopMode>(std::clamp<int>(bgStatus_.loopMode, 0, 2));
+            importBgQueueSnapshot();
+        }
+        bgClient_.setAudioQuality(static_cast<std::uint32_t>(preferredQuality_));
+        bgClient_.setLyricOffsetMs(lyricOffsetMs_);
+        bgClient_.reloadVault();
+    }
+    return bgConnected_;
 }
 
 void FoliaAppController::adjustLyricOffsetMs(int deltaMs) {

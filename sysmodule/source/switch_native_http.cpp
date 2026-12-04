@@ -193,21 +193,30 @@ void SwitchNativeHttpClient::shutdownNetwork() {
 }
 
 HttpResponse SwitchNativeHttpClient::send(const HttpRequest& request) {
-    return execute(request, nullptr);
+    return execute(request, nullptr, nullptr);
 }
 
 HttpResponse SwitchNativeHttpClient::streamGet(
     const HttpRequest& request,
     std::function<bool(const std::uint8_t* data, std::size_t size)> onChunk) {
-    return execute(request, std::move(onChunk));
+    return execute(request, nullptr, std::move(onChunk));
+}
+
+HttpResponse SwitchNativeHttpClient::streamGetWithMeta(
+    const HttpRequest& request,
+    std::function<bool(int statusCode, std::int64_t contentLength, std::int64_t totalRangeSize)> onHeaders,
+    std::function<bool(const std::uint8_t* data, std::size_t size)> onChunk) {
+    return execute(request, std::move(onHeaders), std::move(onChunk));
 }
 
 HttpResponse SwitchNativeHttpClient::execute(
     const HttpRequest& request,
+    std::function<bool(int statusCode, std::int64_t contentLength, std::int64_t totalRangeSize)> onHeaders,
     std::function<bool(const std::uint8_t* data, std::size_t size)> onChunk) {
     HttpResponse resp;
 #if !defined(__SWITCH__)
     (void)request;
+    (void)onHeaders;
     (void)onChunk;
     resp.error = "SwitchNativeHttpClient 仅支持 Switch 环境";
     return resp;
@@ -390,10 +399,12 @@ HttpResponse SwitchNativeHttpClient::execute(
         // 4. Read response headers
         std::string raw;
         raw.reserve(4096);
-        char ioBuf[8192];
+        std::vector<char> ioBufVec(16384);
+        char* ioBuf = ioBufVec.data();
+        const std::size_t ioBufCap = ioBufVec.size();
         std::size_t hdrEnd = std::string::npos;
         while (hdrEnd == std::string::npos && raw.size() < 65536) {
-            ssize_t n = readSome(ioBuf, sizeof(ioBuf));
+            ssize_t n = readSome(ioBuf, ioBufCap);
             if (n <= 0) break;
             raw.append(ioBuf, static_cast<std::size_t>(n));
             hdrEnd = raw.find("\r\n\r\n");
@@ -423,6 +434,7 @@ HttpResponse SwitchNativeHttpClient::execute(
 
         bool isChunked = false;
         std::int64_t contentLength = -1;
+        std::int64_t totalRangeSize = -1;
         std::string location;
         while (std::getline(hss, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -437,6 +449,13 @@ HttpResponse SwitchNativeHttpClient::execute(
             }
             if (key == "location") location = val;
             else if (key == "content-length") contentLength = std::strtoll(val.c_str(), nullptr, 10);
+            else if (key == "content-range") {
+                const std::size_t slash = val.rfind('/');
+                if (slash != std::string::npos) {
+                    const std::int64_t tot = std::strtoll(val.c_str() + slash + 1, nullptr, 10);
+                    if (tot > 0) totalRangeSize = tot;
+                }
+            }
             else if (key == "transfer-encoding" && toLowerAscii(val).find("chunked") != std::string::npos) {
                 isChunked = true;
             }
@@ -453,6 +472,13 @@ HttpResponse SwitchNativeHttpClient::execute(
                 currentBody.clear();
             }
             continue;
+        }
+
+        if (onHeaders) {
+            if (!onHeaders(resp.statusCode, contentLength, totalRangeSize)) {
+                closeTransport();
+                return resp;
+            }
         }
 
         // 5. Read response body (supports Content-Length, Transfer-Encoding: chunked, and EOF)
@@ -491,7 +517,7 @@ HttpResponse SwitchNativeHttpClient::execute(
                         cbuf.erase(0, cpos);
                         cpos = 0;
                     }
-                    ssize_t n = readSome(ioBuf, sizeof(ioBuf));
+                    ssize_t n = readSome(ioBuf, ioBufCap);
                     if (n <= 0) return false;
                     cbuf.append(ioBuf, static_cast<std::size_t>(n));
                 }
@@ -502,7 +528,7 @@ HttpResponse SwitchNativeHttpClient::execute(
                 std::size_t crlf = std::string::npos;
                 while ((crlf = cbuf.find("\r\n", cpos)) == std::string::npos) {
                     if (cbuf.size() - cpos > 128) break;
-                    ssize_t n = readSome(ioBuf, sizeof(ioBuf));
+                    ssize_t n = readSome(ioBuf, ioBufCap);
                     if (n <= 0) break;
                     cbuf.append(ioBuf, static_cast<std::size_t>(n));
                 }
@@ -522,7 +548,7 @@ HttpResponse SwitchNativeHttpClient::execute(
                     } else {
                         cbuf.clear();
                         cpos = 0;
-                        ssize_t n = readSome(ioBuf, std::min(rem, sizeof(ioBuf)));
+                        ssize_t n = readSome(ioBuf, std::min(rem, ioBufCap));
                         if (n <= 0) { rem = 0; aborted = true; break; }
                         if (!emitData(ioBuf, static_cast<std::size_t>(n))) break;
                         rem -= static_cast<std::size_t>(n);
@@ -540,7 +566,7 @@ HttpResponse SwitchNativeHttpClient::execute(
                 remaining -= static_cast<std::int64_t>(take);
             }
             while (remaining > 0 && !aborted) {
-                const std::size_t want = static_cast<std::size_t>(std::min<std::int64_t>(remaining, static_cast<std::int64_t>(sizeof(ioBuf))));
+                const std::size_t want = static_cast<std::size_t>(std::min<std::int64_t>(remaining, static_cast<std::int64_t>(ioBufCap)));
                 ssize_t n = readSome(ioBuf, want);
                 if (n <= 0) break;
                 if (!emitData(ioBuf, static_cast<std::size_t>(n))) break;
@@ -551,7 +577,7 @@ HttpResponse SwitchNativeHttpClient::execute(
                 emitData(leftover.data(), leftover.size());
             }
             while (!aborted) {
-                ssize_t n = readSome(ioBuf, sizeof(ioBuf));
+                ssize_t n = readSome(ioBuf, ioBufCap);
                 if (n <= 0) break;
                 if (!emitData(ioBuf, static_cast<std::size_t>(n))) break;
             }

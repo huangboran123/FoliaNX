@@ -10,6 +10,7 @@ add_compile_definitions(__SWITCH__ FOLIANX_SWITCH=1 FOLIANX_SYSMODULE=1 FOLIANX_
 
 # Only the minimal pure-core sources needed for 4-source streaming + lyrics + vault (zero FFmpeg/curl/Borealis!)
 set(CORE_SYS_SOURCES
+    "${ROOT}/core/source/color_extractor.cpp"
     "${ROOT}/core/source/crypto_vault.cpp"
     "${ROOT}/core/source/lyric_parser.cpp"
     "${ROOT}/core/source/amll_lyrics.cpp"
@@ -58,6 +59,12 @@ target_compile_options(folia_sys PRIVATE
     -Wall -Wextra
     -finput-charset=UTF-8
     -fexec-charset=UTF-8
+)
+
+# Compile audio decode + resampler hot path with -O2 for glitch-free FLAC/MP3 playback on Core 3
+set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/source/bg_audio_engine.cpp"
+    PROPERTIES COMPILE_OPTIONS "-O2"
 )
 
 target_link_directories(folia_sys PRIVATE

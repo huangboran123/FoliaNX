@@ -149,8 +149,7 @@ public:
     bool isPlaybackPaused() const;
     AudioBands playbackBands() const;
     void adjustMasterVolume(float delta);
-    BgLyricPosition bgLyricPosition() const;
-    void cycleBgLyricPosition();
+    bool reconnectBgSysmodule();
 
     // Playback queue & transport
     void playQueue(const std::vector<Track>& tracks, int startIndex);

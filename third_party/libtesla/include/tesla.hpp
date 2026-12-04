@@ -745,26 +745,6 @@ namespace tsl {
 				setLayerPosImpl(x, y);
 			}
 
-			inline void reconfigureLayer(u16 fbW, u16 fbH, u32 posX, u32 posY) {
-				if (!this->m_initialized) return;
-				framebufferClose(&this->m_framebuffer);
-				nwindowClose(&this->m_window);
-
-				framebufferWidth = fbW;
-				framebufferHeight = fbH;
-				cfg::FramebufferWidth = fbW;
-				cfg::FramebufferHeight = fbH;
-				cfg::LayerWidth  = static_cast<u16>(cfg::ScreenWidth * (float(cfg::FramebufferWidth) / float(cfg::LayerMaxWidth)));
-				cfg::LayerHeight = static_cast<u16>(cfg::ScreenHeight * (float(cfg::FramebufferHeight) / float(cfg::LayerMaxHeight)));
-				cfg::LayerPosX = static_cast<u16>(posX);
-				cfg::LayerPosY = static_cast<u16>(posY);
-
-				ASSERT_FATAL(viSetLayerSize(&this->m_layer, cfg::LayerWidth, cfg::LayerHeight));
-				ASSERT_FATAL(viSetLayerPosition(&this->m_layer, cfg::LayerPosX, cfg::LayerPosY));
-				ASSERT_FATAL(nwindowCreateFromLayer(&this->m_window, &this->m_layer));
-				ASSERT_FATAL(framebufferCreate(&this->m_framebuffer, &this->m_window, cfg::FramebufferWidth, cfg::FramebufferHeight, PIXEL_FORMAT_RGBA_4444, 2));
-			}
-
 			static Renderer& getRenderer() {
 				return get();
 			}

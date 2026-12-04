@@ -1,7 +1,7 @@
 #pragma once
 
 #include "folia/bg_ipc.hpp"
-#include "folia/http_client.hpp"
+#include "folia/sys/switch_native_http.hpp"
 #include "folia/types.hpp"
 
 #include <atomic>
@@ -29,7 +29,7 @@ public:
     static constexpr int kOutSampleRate = 48000;
     static constexpr int kOutChannels = 2;
 
-    explicit BgAudioEngine(std::shared_ptr<IHttpClient> http);
+    explicit BgAudioEngine(std::shared_ptr<SwitchNativeHttpClient> http);
     ~BgAudioEngine();
 
     BgAudioEngine(const BgAudioEngine&) = delete;
@@ -50,6 +50,8 @@ public:
     void setGameVolume(float vol);
     float gameVolume() const { return gameVolume_.load(std::memory_order_acquire); }
     bool isGameAudioAvailable() const { return gameAudioAvailable_.load(std::memory_order_acquire); }
+    // Polls pmdmnt / aud:a on a low-priority worker thread (never inside real-time audio output loop!)
+    void pollGameVolume(bool force);
 
     BgPlayState state() const { return state_.load(std::memory_order_acquire); }
     double currentTimeSec() const { return positionSec_.load(std::memory_order_acquire); }
@@ -64,9 +66,8 @@ private:
     static void* playbackThreadEntry(void* arg);
 #endif
     void playbackThreadMain();
-    void syncGameVolumeIfNeeded(bool force);
 
-    std::shared_ptr<IHttpClient> http_;
+    std::shared_ptr<SwitchNativeHttpClient> http_;
 
     std::atomic<bool> initialized_{false};
     std::atomic<bool> quitting_{false};

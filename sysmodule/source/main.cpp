@@ -264,6 +264,26 @@ bool dispatchIpcRequest(folia::sys::BgServiceController& ctrl, std::atomic<bool>
             quitRequested.store(true, std::memory_order_release);
             writeCmifResponse(tls, 0);
             return true;
+        case folia::BgCmdId::GetCoverArt: {
+            if (req.meta.num_recv_buffers < 1) {
+                writeCmifResponse(tls, MAKERESULT(Module_Libnx, LibnxError_BadInput));
+                return true;
+            }
+            void* dst = hipcGetBufferAddress(&req.data.recv_buffers[0]);
+            const std::size_t dstSize = hipcGetBufferSize(&req.data.recv_buffers[0]);
+            if (!dst || dstSize < folia::kBgCoverBytes) {
+                writeCmifResponse(tls, MAKERESULT(Module_Libnx, LibnxError_BadInput));
+                return true;
+            }
+            struct {
+                std::uint32_t rev;
+                std::uint32_t hasCover;
+            } out{};
+            const bool ok = ctrl.copyCoverArt(static_cast<std::uint8_t*>(dst), dstSize, out.rev);
+            out.hasCover = ok ? 1u : 0u;
+            writeCmifResponse(tls, 0, &out, sizeof(out));
+            return true;
+        }
         default:
             writeCmifResponse(tls, MAKERESULT(Module_Libnx, LibnxError_BadInput));
             return true;
