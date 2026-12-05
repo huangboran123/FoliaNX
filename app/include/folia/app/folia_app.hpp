@@ -212,6 +212,7 @@ private:
     void fetchCoverAndLyricsWorker(Track track, std::uint64_t playGen);
     void pollBgServiceOnUi(float dtSec);
     void importBgQueueSnapshot();
+    bool pushForegroundQueueToBg(double startPosSec, bool autoPlay);
     void saveVault();
     void loadVault();
 
@@ -230,6 +231,7 @@ private:
     std::uint32_t lastSyncedBgRev_ = 0;
     std::string lastSyncedBgTrackId_;
     float bgPollTimer_ = 0.0f;
+    float bgSeekHoldTimer_ = 0.0f;
 
     // UI state (main thread)
     AppSurface surface_ = AppSurface::Home;

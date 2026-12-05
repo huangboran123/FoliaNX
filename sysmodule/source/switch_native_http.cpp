@@ -121,6 +121,7 @@ std::string resolveRedirectUrl(const ParsedUrl& base, const std::string& locatio
 
 struct SwitchNativeHttpClient::Impl {
     std::mutex initMutex;
+    std::mutex sslCtxMutex;
     bool networkInitialized = false;
 #if defined(__SWITCH__)
     bool sslInitialized = false;
@@ -150,7 +151,7 @@ bool SwitchNativeHttpClient::ensureNetworkReady() {
         .udp_tx_buf_size     = 0x2400,
         .udp_rx_buf_size     = 0x4000,
         .sb_efficiency       = 2,
-        .num_bsd_sessions    = 2,
+        .num_bsd_sessions    = 4,
         .bsd_service_type    = BsdServiceType_Auto,
     };
 
@@ -159,7 +160,7 @@ bool SwitchNativeHttpClient::ensureNetworkReady() {
     }
     impl_->networkInitialized = true;
 
-    if (R_SUCCEEDED(sslInitialize(2))) {
+    if (R_SUCCEEDED(sslInitialize(4))) {
         impl_->sslInitialized = true;
         // Prefer TLS 1.0..1.3 on HOS 11.0.0+, fall back to Auto (TLS 1.0..1.2) on older firmware
         Result rc = sslCreateContext(&impl_->sslCtx, SslVersion_Auto | SslVersion_TlsV13);
@@ -226,6 +227,7 @@ HttpResponse SwitchNativeHttpClient::execute(
         return resp;
     }
 
+    try {
     std::string currentUrl = request.url;
     std::string currentMethod = request.method.empty() ? "GET" : request.method;
     std::string currentBody = request.body;
@@ -296,7 +298,13 @@ HttpResponse SwitchNativeHttpClient::execute(
         };
 
         if (useSsl) {
-            if (R_FAILED(sslContextCreateConnection(&impl_->sslCtx, &sslConn))) {
+            Result createRc = 0;
+            {
+                // Serialize ISslContext IPC handle access across concurrent audio & cover threads
+                std::lock_guard<std::mutex> sslLock(impl_->sslCtxMutex);
+                createRc = sslContextCreateConnection(&impl_->sslCtx, &sslConn);
+            }
+            if (R_FAILED(createRc)) {
                 closeTransport();
                 resp.error = "SSL 连接创建失败";
                 return resp;
@@ -589,6 +597,10 @@ HttpResponse SwitchNativeHttpClient::execute(
 
     resp.error = "重定向次数过多";
     return resp;
+    } catch (...) {
+        resp.error = "HTTP 内部异常";
+        return resp;
+    }
 #endif
 }
 

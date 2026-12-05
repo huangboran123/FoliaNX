@@ -1895,50 +1895,50 @@ void FoliaRootView::drawSettingsSurface(NVGcontext* vg, float width, float heigh
         nvgText(vg, rightX + rightW - 20.0f, topY + 18.0f, truncateUtf8(status, 34).c_str(), nullptr);
     }
 
-    std::string sumMain;
-    std::string sumSub;
-    bool sumOnline = false;
-    if (settingsCategoryIdx_ == 0) {
-        sumOnline = ncm.loggedIn;
-        sumMain = ncm.loggedIn ? ("当前登录：" + ncm.nickname + "  (" + ncm.statusText + ")") : "当前状态：未登录网易云音乐";
-        sumSub = ncm.loggedIn ? ("UID: " + ncm.userId + " · 已同步我喜欢、自建/收藏歌单、收藏专辑与日推")
-                              : "支持手机网易云扫码或粘贴 MUSIC_U，登录后自动加载个人曲库";
-    } else if (settingsCategoryIdx_ == 1) {
-        sumOnline = qq.loggedIn;
-        sumMain = qq.loggedIn ? ("当前登录：" + qq.nickname + "  (" + qq.statusText + ")") : "当前状态：未登录 QQ 音乐";
-        sumSub = qq.loggedIn ? ("账号 ID: " + qq.userId + " · 已启用 QIMEI + encryptUin，支持我喜欢/自建/收藏歌单与专辑")
-                             : "推荐使用手机 QQ 扫码或微信扫码（自动获取 encryptUin 与我喜欢/收藏歌单）";
-    } else if (settingsCategoryIdx_ == 2) {
-        sumOnline = nav.loggedIn;
-        sumMain = nav.loggedIn ? ("已连接 Navidrome · 用户 " + nav.nickname) : "尚未连接到 Navidrome / Subsonic 服务器";
-        sumSub = nav.loggedIn ? nav.statusText : "填写服务器地址、用户名与密码后点击「测试连接并加密保存」即可直连";
-    } else {
-        sumMain = "FoliaNX 0.2 · 原生移植 Folia (8 套舞台特效 / Grid3D / UnifiedPanel)";
-        sumSub = "Switch 原生 FFmpeg 7.1 + libnx audren + OpenGL Fluid 流体着色器，零后端直连";
+    const bool hasSummaryCard = (settingsCategoryIdx_ != 3);
+    if (hasSummaryCard) {
+        std::string sumMain;
+        std::string sumSub;
+        bool sumOnline = false;
+        if (settingsCategoryIdx_ == 0) {
+            sumOnline = ncm.loggedIn;
+            sumMain = ncm.loggedIn ? ("当前登录：" + ncm.nickname + "  (" + ncm.statusText + ")") : "当前状态：未登录网易云音乐";
+            sumSub = ncm.loggedIn ? ("UID: " + ncm.userId + " · 已同步我喜欢、自建/收藏歌单、收藏专辑与日推")
+                                  : "支持手机网易云扫码或粘贴 MUSIC_U，登录后自动加载个人曲库";
+        } else if (settingsCategoryIdx_ == 1) {
+            sumOnline = qq.loggedIn;
+            sumMain = qq.loggedIn ? ("当前登录：" + qq.nickname + "  (" + qq.statusText + ")") : "当前状态：未登录 QQ 音乐";
+            sumSub = qq.loggedIn ? ("账号 ID: " + qq.userId + " · 已启用 QIMEI + encryptUin，支持我喜欢/自建/收藏歌单与专辑")
+                                 : "推荐使用手机 QQ 扫码或微信扫码（自动获取 encryptUin 与我喜欢/收藏歌单）";
+        } else {
+            sumOnline = nav.loggedIn;
+            sumMain = nav.loggedIn ? ("已连接 Navidrome · 用户 " + nav.nickname) : "尚未连接到 Navidrome / Subsonic 服务器";
+            sumSub = nav.loggedIn ? nav.statusText : "填写服务器地址、用户名与密码后点击「测试连接并加密保存」即可直连";
+        }
+
+        nvgBeginPath(vg);
+        nvgRoundedRect(vg, rightX + 18.0f, topY + 48.0f, rightW - 36.0f, 64.0f, 13.0f);
+        nvgFillColor(vg, sumOnline ? ui.itemActiveBg : ui.itemBg);
+        nvgFill(vg);
+        nvgStrokeColor(vg, sumOnline ? ui.accent : ui.border);
+        nvgStroke(vg);
+
+        float sumTextX = rightX + 34.0f;
+        if (settingsCategoryIdx_ == 0 || settingsCategoryIdx_ == 1) {
+            const bool isQqCat = (settingsCategoryIdx_ == 1);
+            drawAccountAvatar(vg, rightX + 52.0f, topY + 80.0f, 22.0f, isQqCat ? qq : ncm, isQqCat, true, ui.avatarRing);
+            sumTextX = rightX + 88.0f;
+        }
+
+        setSans(vg);
+        nvgFontSize(vg, 15.0f);
+        nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
+        nvgFillColor(vg, ui.textPrimary);
+        nvgText(vg, sumTextX, topY + 59.0f, sumMain.c_str(), nullptr);
+        nvgFontSize(vg, 12.2f);
+        nvgFillColor(vg, ui.textSecondary);
+        nvgText(vg, sumTextX, topY + 84.0f, sumSub.c_str(), nullptr);
     }
-
-    nvgBeginPath(vg);
-    nvgRoundedRect(vg, rightX + 18.0f, topY + 48.0f, rightW - 36.0f, 64.0f, 13.0f);
-    nvgFillColor(vg, sumOnline ? ui.itemActiveBg : ui.itemBg);
-    nvgFill(vg);
-    nvgStrokeColor(vg, sumOnline ? ui.accent : ui.border);
-    nvgStroke(vg);
-
-    float sumTextX = rightX + 34.0f;
-    if (settingsCategoryIdx_ == 0 || settingsCategoryIdx_ == 1) {
-        const bool isQqCat = (settingsCategoryIdx_ == 1);
-        drawAccountAvatar(vg, rightX + 52.0f, topY + 80.0f, 22.0f, isQqCat ? qq : ncm, isQqCat, true, ui.avatarRing);
-        sumTextX = rightX + 88.0f;
-    }
-
-    setSans(vg);
-    nvgFontSize(vg, 15.0f);
-    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
-    nvgFillColor(vg, ui.textPrimary);
-    nvgText(vg, sumTextX, topY + 59.0f, sumMain.c_str(), nullptr);
-    nvgFontSize(vg, 12.2f);
-    nvgFillColor(vg, ui.textSecondary);
-    nvgText(vg, sumTextX, topY + 84.0f, sumSub.c_str(), nullptr);
 
     const bool qrMatchesCat = (app_.qrTextureHandle() > 0) &&
         (qr.status == QrLoginStatus::WaitingScan || qr.status == QrLoginStatus::WaitingConfirm) &&
@@ -1986,11 +1986,13 @@ void FoliaRootView::drawSettingsSurface(NVGcontext* vg, float width, float heigh
 
     const float btnX = rightX + 18.0f;
     const float btnW = qrMatchesCat ? (rightW - 300.0f) : (rightW - 36.0f);
-    const float btnH = (actions.size() >= 7) ? 48.0f : 52.0f;
-    const float btnStride = (actions.size() >= 7) ? 56.0f : 62.0f;
+    const float btnStartY = hasSummaryCard ? (topY + 128.0f) : (topY + 52.0f);
+    const float btnH = 52.0f;
+    const float btnStride = 62.0f;
 
+    setSans(vg);
     for (int i = 0; i < static_cast<int>(actions.size()); ++i) {
-        float ry = topY + 128.0f + static_cast<float>(i) * btnStride;
+        float ry = btnStartY + static_cast<float>(i) * btnStride;
         bool sel = (!focusOnSettingsNav_) && (settingsActionIdx_ == i);
 
         nvgBeginPath(vg);
@@ -2591,9 +2593,10 @@ void FoliaRootView::handleTouchPoint(float px, float py) {
              (settingsCategoryIdx_ == 1 && (qr.provider == QrLoginProvider::QqMobile || qr.provider == QrLoginProvider::QqWechat)));
         const float btnX = rightX + 18.0f;
         const float btnW = qrMatchesCat ? (rightW - 300.0f) : (rightW - 36.0f);
-        if (px >= btnX && px <= btnX + btnW && py >= topY + 128.0f && py < topY + contentH - 6.0f) {
-            const float stride = (settingsActionCount(settingsCategoryIdx_) >= 7) ? 56.0f : 62.0f;
-            int row = static_cast<int>((py - (topY + 128.0f)) / stride);
+        const float btnStartY = (settingsCategoryIdx_ == 3) ? (topY + 52.0f) : (topY + 128.0f);
+        if (px >= btnX && px <= btnX + btnW && py >= btnStartY && py < topY + contentH - 6.0f) {
+            const float stride = 62.0f;
+            int row = static_cast<int>((py - btnStartY) / stride);
             if (row >= 0 && row < settingsActionCount(settingsCategoryIdx_)) {
                 focusOnSettingsNav_ = false;
                 settingsActionIdx_ = row;

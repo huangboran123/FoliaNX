@@ -44,7 +44,12 @@ public:
 
     void fillStatus(BgStatus& out) const;
     bool copyCoverArt(std::uint8_t* dstRgba, std::size_t dstSize, std::uint32_t& outRev) const;
-    bool setQueueFromJson(const std::string& jsonUtf8, std::uint32_t startIndex, bool autoPlay);
+    bool setQueueFromJson(
+        std::string jsonUtf8,
+        std::uint32_t startIndex,
+        bool autoPlay,
+        double startPositionSec = 0.0,
+        std::uint32_t* outQueueRev = nullptr);
     std::string exportQueueJson() const;
 
     void playPause();
@@ -75,7 +80,7 @@ private:
     void loadVaultLockedOrAsync();
     void loadBgState();
     void saveBgState();
-    void resolveAndStartTrack(const Track& track, std::uint64_t gen);
+    void resolveAndStartTrack(const Track& track, std::uint64_t gen, double startPosSec = 0.0);
     void fetchCoverAndExtractColor(const Track& track, std::uint64_t gen);
 
     std::shared_ptr<SwitchNativeHttpClient> http_;

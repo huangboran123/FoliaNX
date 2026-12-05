@@ -38,7 +38,7 @@ public:
     bool init();
     void shutdown();
 
-    void playStream(const StreamInfo& stream, double knownDurationSec = 0.0);
+    void playStream(const StreamInfo& stream, double knownDurationSec = 0.0, double startPosSec = 0.0);
     void stop();
     void setPaused(bool paused);
     void togglePause();
@@ -86,6 +86,7 @@ private:
     std::condition_variable cmdCv_;
     StreamInfo pendingStream_;
     double pendingDuration_ = 0.0;
+    double pendingStartPos_ = 0.0;
     bool hasPendingOpen_ = false;
     bool hasPendingStop_ = false;
     bool hasPendingSeek_ = false;

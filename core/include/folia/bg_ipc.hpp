@@ -14,7 +14,7 @@ namespace folia {
 
 constexpr const char* kBgServiceName = "folia:bg";
 constexpr std::uint64_t kBgTitleId = 0x42000000000F011AULL;
-constexpr std::uint32_t kBgIpcVersion = 2;
+constexpr std::uint32_t kBgIpcVersion = 3;
 
 // Compact 48x48 RGBA8888 album cover thumbnail transferred to FoliaNX.ovl on track change (9,216 bytes)
 constexpr std::uint32_t kBgCoverDim = 48;
@@ -218,14 +218,21 @@ public:
 #endif
     }
 
-    bool setQueueJson(const std::string& jsonUtf8, std::uint32_t startIndex, bool autoPlay) {
+    bool setQueueJson(
+        const std::string& jsonUtf8,
+        std::uint32_t startIndex,
+        bool autoPlay,
+        double startPositionSec = 0.0,
+        std::uint32_t* outQueueRev = nullptr) {
 #if defined(__SWITCH__)
         if (!connected_ || jsonUtf8.empty()) return false;
         const struct {
             std::uint32_t startIndex;
             std::uint32_t autoPlay;
-        } in = { startIndex, autoPlay ? 1u : 0u };
-        Result rc = serviceDispatchIn(&srv_, static_cast<std::uint32_t>(BgCmdId::SetQueueJson), in,
+            double startPositionSec;
+        } in = { startIndex, autoPlay ? 1u : 0u, startPositionSec > 0.0 ? startPositionSec : 0.0 };
+        std::uint32_t revOut = 0;
+        Result rc = serviceDispatchInOut(&srv_, static_cast<std::uint32_t>(BgCmdId::SetQueueJson), in, revOut,
             .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In },
             .buffers = { { jsonUtf8.data(), jsonUtf8.size() } },
         );
@@ -233,9 +240,10 @@ public:
             handleTransportError(rc);
             return false;
         }
+        if (outQueueRev) *outQueueRev = revOut;
         return true;
 #else
-        (void)jsonUtf8; (void)startIndex; (void)autoPlay;
+        (void)jsonUtf8; (void)startIndex; (void)autoPlay; (void)startPositionSec; (void)outQueueRev;
         return false;
 #endif
     }

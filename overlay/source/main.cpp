@@ -42,7 +42,16 @@ RgbF brightenRgb(const RgbF& c, float lift) {
     };
 }
 
+RgbF darkenRgb(const RgbF& c, float factor) {
+    return {
+        std::clamp(c.r * factor, 0.0f, 1.0f),
+        std::clamp(c.g * factor, 0.0f, 1.0f),
+        std::clamp(c.b * factor, 0.0f, 1.0f),
+    };
+}
+
 RgbF mixRgb(const RgbF& a, const RgbF& b, float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
     return {
         a.r + (b.r - a.r) * t,
         a.g + (b.g - a.g) * t,
@@ -59,6 +68,423 @@ Color rgbToTsl(const RgbF& c, u8 alpha4 = 0xF) {
         return static_cast<u8>(std::clamp(static_cast<int>(std::lround(v * 15.0f)), 0, 15));
     };
     return Color{q(c.r), q(c.g), q(c.b), alpha4};
+}
+
+// ============================================================================
+// Sub-Pixel SDF Anti-Aliased Vector Primitives (smooth under Switch 1.5x scale)
+// ============================================================================
+
+inline float smoothCoverage(float sdf, float aaHalf = 0.72f) {
+    const float t = std::clamp((aaHalf - sdf) / (2.0f * aaHalf), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+inline void blendPixelAA(Renderer* r, s32 x, s32 y, const RgbF& col, float alpha01) {
+    if (alpha01 <= 0.02f) return;
+    const u8 a4 = static_cast<u8>(std::clamp(static_cast<int>(std::lround(alpha01 * 15.0f)), 0, 15));
+    if (a4 == 0) return;
+    r->setPixelBlendSrc(x, y, rgbToTsl(col, a4));
+}
+
+inline float sdCircle(float px, float py, float cx, float cy, float rad) {
+    const float dx = px - cx;
+    const float dy = py - cy;
+    return std::sqrt(dx * dx + dy * dy) - rad;
+}
+
+inline float sdRoundedBox(float px, float py, float cx, float cy, float hw, float hh, float rad) {
+    const float r = std::min(rad, std::min(hw, hh));
+    const float qx = std::fabs(px - cx) - (hw - r);
+    const float qy = std::fabs(py - cy) - (hh - r);
+    const float out = std::sqrt(std::max(qx, 0.0f) * std::max(qx, 0.0f) +
+                                std::max(qy, 0.0f) * std::max(qy, 0.0f));
+    const float in = std::min(std::max(qx, qy), 0.0f);
+    return out + in - r;
+}
+
+inline float sdSegment(float px, float py, float ax, float ay, float bx, float by) {
+    const float pax = px - ax, pay = py - ay;
+    const float bax = bx - ax, bay = by - ay;
+    const float denom = bax * bax + bay * bay;
+    const float h = (denom > 1e-6f) ? std::clamp((pax * bax + pay * bay) / denom, 0.0f, 1.0f) : 0.0f;
+    const float dx = pax - bax * h;
+    const float dy = pay - bay * h;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+inline float sdRoundedTriangle(
+    float px, float py,
+    float ax, float ay, float bx, float by, float cx, float cy,
+    float cornerRad) {
+    const float d0 = sdSegment(px, py, ax, ay, bx, by);
+    const float d1 = sdSegment(px, py, bx, by, cx, cy);
+    const float d2 = sdSegment(px, py, cx, cy, ax, ay);
+    const float d = std::min({d0, d1, d2});
+    const float s0 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    const float s1 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+    const float s2 = (ax - cx) * (py - cy) - (ay - cy) * (px - cy);
+    const bool inside = (s0 >= 0.0f && s1 >= 0.0f && s2 >= 0.0f) ||
+                        (s0 <= 0.0f && s1 <= 0.0f && s2 <= 0.0f);
+    return (inside ? -d : d) - cornerRad;
+}
+
+// Fast anti-aliased rounded rectangle card with optional seamless rounded border.
+// Uses bulk drawRect for the strict opaque interior and SDF AA strictly on the outer ring/corners.
+void drawRoundedCardAA(
+    Renderer* r,
+    s32 x, s32 y, s32 w, s32 h,
+    float rad,
+    const RgbF& fillCol,
+    float fillAlpha,
+    float borderThick,
+    const RgbF& borderCol,
+    float borderAlpha = 1.0f) {
+    if (w <= 0 || h <= 0) return;
+    const float cx = static_cast<float>(x) + static_cast<float>(w) * 0.5f;
+    const float cy = static_cast<float>(y) + static_cast<float>(h) * 0.5f;
+    const float hw = static_cast<float>(w) * 0.5f;
+    const float hh = static_cast<float>(h) * 0.5f;
+    rad = std::min(rad, std::min(hw, hh));
+
+    // Safe inner axis-aligned region that is 100% pure fill (zero border, zero rounded corner)
+    const s32 inset = static_cast<s32>(std::ceil(std::max(rad, borderThick) + 2.0f));
+    const bool hasFastCore = (w > inset * 2 && h > inset * 2);
+    const s32 coreX0 = x + inset;
+    const s32 coreY0 = y + inset;
+    const s32 coreX1 = x + w - inset;
+    const s32 coreY1 = y + h - inset;
+
+    if (hasFastCore && fillAlpha > 0.02f) {
+        const Color fc = rgbToTsl(fillCol, static_cast<u8>(std::clamp(static_cast<int>(std::lround(fillAlpha * 15.0f)), 0, 15)));
+        for (s32 py = coreY0; py < coreY1; ++py) {
+            for (s32 px = coreX0; px < coreX1; ++px) {
+                r->setPixelBlendSrc(px, py, fc);
+            }
+        }
+    }
+
+    const s32 pad = 2;
+    for (s32 py = y - pad; py < y + h + pad; ++py) {
+        for (s32 px = x - pad; px < x + w + pad; ++px) {
+            if (hasFastCore && px >= coreX0 && px < coreX1 && py >= coreY0 && py < coreY1) {
+                px = coreX1 - 1;
+                continue;
+            }
+            const float d = sdRoundedBox(static_cast<float>(px) + 0.5f, static_cast<float>(py) + 0.5f, cx, cy, hw, hh, rad);
+            const float outerCov = smoothCoverage(d, 0.72f);
+            if (outerCov <= 0.005f) continue;
+
+            if (borderThick > 0.05f && borderAlpha > 0.01f) {
+                const float innerCov = smoothCoverage(d + borderThick, 0.72f);
+                const float ringT = std::clamp(1.0f - innerCov, 0.0f, 1.0f);
+                const float totalA = outerCov * (fillAlpha * innerCov + borderAlpha * ringT);
+                const RgbF col = mixRgb(fillCol, borderCol, ringT);
+                blendPixelAA(r, px, py, col, totalA);
+            } else {
+                blendPixelAA(r, px, py, fillCol, outerCov * fillAlpha);
+            }
+        }
+    }
+}
+
+// Smooth anti-aliased horizontal capsule pill (for progress bar and volume tracks)
+void drawPillTrackAA(Renderer* r, s32 x, s32 y, s32 w, s32 h, const RgbF& col, float alpha = 1.0f) {
+    if (w <= 0 || h <= 0) return;
+    const float rad = static_cast<float>(h) * 0.5f;
+    const float cx = static_cast<float>(x) + static_cast<float>(w) * 0.5f;
+    const float cy = static_cast<float>(y) + static_cast<float>(h) * 0.5f;
+    const float hw = static_cast<float>(w) * 0.5f;
+    const float hh = static_cast<float>(h) * 0.5f;
+
+    for (s32 py = y - 1; py <= y + h; ++py) {
+        for (s32 px = x - 1; px <= x + w; ++px) {
+            const float d = sdRoundedBox(static_cast<float>(px) + 0.5f, static_cast<float>(py) + 0.5f, cx, cy, hw, hh, rad);
+            const float cov = smoothCoverage(d, 0.68f);
+            if (cov > 0.01f) {
+                blendPixelAA(r, px, py, col, cov * alpha);
+            }
+        }
+    }
+}
+
+void drawCircleAA(Renderer* r, float cx, float cy, float rad, const RgbF& col, float alpha = 1.0f) {
+    const s32 x0 = static_cast<s32>(std::floor(cx - rad - 2.0f));
+    const s32 x1 = static_cast<s32>(std::ceil(cx + rad + 2.0f));
+    const s32 y0 = static_cast<s32>(std::floor(cy - rad - 2.0f));
+    const s32 y1 = static_cast<s32>(std::ceil(cy + rad + 2.0f));
+    for (s32 py = y0; py <= y1; ++py) {
+        for (s32 px = x0; px <= x1; ++px) {
+            const float d = sdCircle(static_cast<float>(px) + 0.5f, static_cast<float>(py) + 0.5f, cx, cy, rad);
+            const float cov = smoothCoverage(d, 0.72f);
+            if (cov > 0.01f) {
+                blendPixelAA(r, px, py, col, cov * alpha);
+            }
+        }
+    }
+}
+
+// Single-pass composite SDF circle button (fill + subtle top sheen + smooth ring + optional focus halo).
+// Zero stacked-circle staircasing or moire rings!
+void drawCircleButtonAA(
+    Renderer* r,
+    float cx, float cy,
+    float innerRad,
+    float ringThick,
+    float glowWidth,
+    const RgbF& fillCol,
+    const RgbF& ringCol,
+    const RgbF& glowCol,
+    bool subtleSheen) {
+    const float outerRingR = innerRad + ringThick;
+    const float totalR = outerRingR + glowWidth;
+    const s32 x0 = static_cast<s32>(std::floor(cx - totalR - 2.0f));
+    const s32 x1 = static_cast<s32>(std::ceil(cx + totalR + 2.0f));
+    const s32 y0 = static_cast<s32>(std::floor(cy - totalR - 2.0f));
+    const s32 y1 = static_cast<s32>(std::ceil(cy + totalR + 2.0f));
+
+    for (s32 py = y0; py <= y1; ++py) {
+        const float fpy = static_cast<float>(py) + 0.5f;
+        const float ny = std::clamp((fpy - (cy - innerRad)) / std::max(1.0f, innerRad * 2.0f), 0.0f, 1.0f);
+        const RgbF shadedFill = subtleSheen
+            ? mixRgb(brightenRgb(fillCol, 0.14f), darkenRgb(fillCol, 0.90f), ny)
+            : fillCol;
+
+        for (s32 px = x0; px <= x1; ++px) {
+            const float fpx = static_cast<float>(px) + 0.5f;
+            const float dx = fpx - cx;
+            const float dy = fpy - cy;
+            const float dist = std::sqrt(dx * dx + dy * dy);
+            if (dist > totalR + 1.5f) continue;
+
+            // 1. Soft focus glow outside ring
+            float outAlpha = 0.0f;
+            RgbF outRgb = glowCol;
+            if (glowWidth > 0.1f && dist < totalR + 0.5f) {
+                const float g = std::clamp((totalR - dist) / glowWidth, 0.0f, 1.0f);
+                outAlpha = g * g * 0.42f;
+            }
+
+            // 2. Crisp anti-aliased ring + interior body
+            const float ringCov = smoothCoverage(dist - outerRingR, 0.75f);
+            if (ringCov > 0.005f) {
+                const float innerCov = smoothCoverage(dist - innerRad, 0.75f);
+                const RgbF bodyRgb = mixRgb(ringCol, shadedFill, innerCov);
+                // Composite body over soft outer glow cleanly in linear float
+                outRgb = mixRgb(outRgb, bodyRgb, ringCov);
+                outAlpha = ringCov + outAlpha * (1.0f - ringCov);
+            }
+
+            blendPixelAA(r, px, py, outRgb, outAlpha);
+        }
+    }
+}
+
+// Single-pass composite anti-aliased slider thumb knob (accent core + crisp white ring + subtle glow)
+void drawSliderKnobAA(
+    Renderer* r,
+    float cx, float cy,
+    float coreRad,
+    float whiteRingThick,
+    bool focused,
+    const RgbF& accentCol,
+    const RgbF& glowCol) {
+    const RgbF white{1.0f, 1.0f, 1.0f};
+    const float glowW = focused ? 3.5f : 1.5f;
+    const RgbF halo = focused ? glowCol : RgbF{0.0f, 0.0f, 0.0f};
+    drawCircleButtonAA(r, cx, cy, coreRad, whiteRingThick, glowW, accentCol, white, halo, false);
+}
+
+// Anti-aliased Play triangle with subtle iOS/Apple-style rounded corners
+void drawPlayIconAA(Renderer* r, float cx, float cy, float size, const RgbF& col) {
+    // Optically shifted slightly right (+1.5px) for true visual centering inside circle
+    const float ox = cx + 1.5f;
+    const float ax = ox - size * 0.52f, ay = cy - size * 0.68f;
+    const float bx = ox - size * 0.52f, by = cy + size * 0.68f;
+    const float tx = ox + size * 0.72f, ty = cy;
+    const float cornerR = 1.6f;
+
+    const s32 x0 = static_cast<s32>(std::floor(ax - cornerR - 2.0f));
+    const s32 x1 = static_cast<s32>(std::ceil(tx + cornerR + 2.0f));
+    const s32 y0 = static_cast<s32>(std::floor(ay - cornerR - 2.0f));
+    const s32 y1 = static_cast<s32>(std::ceil(by + cornerR + 2.0f));
+
+    for (s32 py = y0; py <= y1; ++py) {
+        for (s32 px = x0; px <= x1; ++px) {
+            const float d = sdRoundedTriangle(
+                static_cast<float>(px) + 0.5f, static_cast<float>(py) + 0.5f,
+                ax, ay, bx, by, tx, ty, cornerR);
+            const float cov = smoothCoverage(d, 0.68f);
+            if (cov > 0.01f) blendPixelAA(r, px, py, col, cov);
+        }
+    }
+}
+
+// Anti-aliased Pause double rounded pill bars
+void drawPauseIconAA(Renderer* r, float cx, float cy, float halfH, const RgbF& col) {
+    const float barHW = 2.65f;
+    const float gap = 5.4f;
+    const float rad = 2.1f;
+
+    const s32 x0 = static_cast<s32>(std::floor(cx - gap - barHW - 2.0f));
+    const s32 x1 = static_cast<s32>(std::ceil(cx + gap + barHW + 2.0f));
+    const s32 y0 = static_cast<s32>(std::floor(cy - halfH - 2.0f));
+    const s32 y1 = static_cast<s32>(std::ceil(cy + halfH + 2.0f));
+
+    for (s32 py = y0; py <= y1; ++py) {
+        for (s32 px = x0; px <= x1; ++px) {
+            const float fpx = static_cast<float>(px) + 0.5f;
+            const float fpy = static_cast<float>(py) + 0.5f;
+            const float dL = sdRoundedBox(fpx, fpy, cx - gap, cy, barHW, halfH, rad);
+            const float dR = sdRoundedBox(fpx, fpy, cx + gap, cy, barHW, halfH, rad);
+            const float cov = smoothCoverage(std::min(dL, dR), 0.68f);
+            if (cov > 0.01f) blendPixelAA(r, px, py, col, cov);
+        }
+    }
+}
+
+// Anti-aliased Previous Track icon (rounded vertical stop bar + smooth left triangle)
+void drawPrevIconAA(Renderer* r, float cx, float cy, const RgbF& col) {
+    const float barCx = cx - 6.6f;
+    const float barHW = 1.45f, barHH = 6.8f;
+    const float ax = cx + 6.4f, ay = cy - 5.8f;
+    const float bx = cx + 6.4f, by = cy + 5.8f;
+    const float tx = cx - 3.6f, ty = cy;
+    const float triR = 1.15f;
+
+    const s32 x0 = static_cast<s32>(std::floor(cx - 11.0f));
+    const s32 x1 = static_cast<s32>(std::ceil(cx + 11.0f));
+    const s32 y0 = static_cast<s32>(std::floor(cy - 10.0f));
+    const s32 y1 = static_cast<s32>(std::ceil(cy + 10.0f));
+
+    for (s32 py = y0; py <= y1; ++py) {
+        for (s32 px = x0; px <= x1; ++px) {
+            const float fpx = static_cast<float>(px) + 0.5f;
+            const float fpy = static_cast<float>(py) + 0.5f;
+            const float dBar = sdRoundedBox(fpx, fpy, barCx, cy, barHW, barHH, 1.2f);
+            const float dTri = sdRoundedTriangle(fpx, fpy, ax, ay, bx, by, tx, ty, triR);
+            const float cov = smoothCoverage(std::min(dBar, dTri), 0.68f);
+            if (cov > 0.01f) blendPixelAA(r, px, py, col, cov);
+        }
+    }
+}
+
+// Anti-aliased Next Track icon (smooth right triangle + rounded vertical stop bar)
+void drawNextIconAA(Renderer* r, float cx, float cy, const RgbF& col) {
+    const float barCx = cx + 6.6f;
+    const float barHW = 1.45f, barHH = 6.8f;
+    const float ax = cx - 6.4f, ay = cy - 5.8f;
+    const float bx = cx - 6.4f, by = cy + 5.8f;
+    const float tx = cx + 3.6f, ty = cy;
+    const float triR = 1.15f;
+
+    const s32 x0 = static_cast<s32>(std::floor(cx - 11.0f));
+    const s32 x1 = static_cast<s32>(std::ceil(cx + 11.0f));
+    const s32 y0 = static_cast<s32>(std::floor(cy - 10.0f));
+    const s32 y1 = static_cast<s32>(std::ceil(cy + 10.0f));
+
+    for (s32 py = y0; py <= y1; ++py) {
+        for (s32 px = x0; px <= x1; ++px) {
+            const float fpx = static_cast<float>(px) + 0.5f;
+            const float fpy = static_cast<float>(py) + 0.5f;
+            const float dBar = sdRoundedBox(fpx, fpy, barCx, cy, barHW, barHH, 1.2f);
+            const float dTri = sdRoundedTriangle(fpx, fpy, ax, ay, bx, by, tx, ty, triR);
+            const float cov = smoothCoverage(std::min(dBar, dTri), 0.68f);
+            if (cov > 0.01f) blendPixelAA(r, px, py, col, cov);
+        }
+    }
+}
+
+// Anti-aliased Speaker icon (smooth rounded speaker cone + curved concentric sound-wave arcs)
+void drawSpeakerIconAA(Renderer* r, float x, float cy, const RgbF& col, bool activeWaves) {
+    const float waveCx = x + 9.2f;
+    const s32 x0 = static_cast<s32>(std::floor(x - 2.0f));
+    const s32 x1 = static_cast<s32>(std::ceil(x + 21.0f));
+    const s32 y0 = static_cast<s32>(std::floor(cy - 10.0f));
+    const s32 y1 = static_cast<s32>(std::ceil(cy + 10.0f));
+
+    for (s32 py = y0; py <= y1; ++py) {
+        for (s32 px = x0; px <= x1; ++px) {
+            const float fpx = static_cast<float>(px) + 0.5f;
+            const float fpy = static_cast<float>(py) + 0.5f;
+
+            // Speaker body: rounded small rectangle + flared cone triangle
+            const float dBase = sdRoundedBox(fpx, fpy, x + 2.6f, cy, 2.4f, 3.2f, 1.1f);
+            const float dCone = sdRoundedTriangle(
+                fpx, fpy,
+                x + 2.5f, cy,
+                x + 9.4f, cy - 6.2f,
+                x + 9.4f, cy + 6.2f,
+                0.85f);
+            float d = std::min(dBase, dCone);
+
+            // Two smooth curved sound-wave arcs on the right side (within +/- 42 degrees)
+            if (activeWaves) {
+                const float dx = fpx - waveCx;
+                const float dy = fpy - cy;
+                if (dx > 0.8f) {
+                    const float dist = std::sqrt(dx * dx + dy * dy);
+                    const float ang = std::fabs(std::atan2(dy, dx));
+                    constexpr float kMaxAng = 0.72f; // ~41 deg
+                    if (ang <= kMaxAng + 0.12f) {
+                        const float dArc1 = std::fabs(dist - 4.4f) - 0.85f;
+                        const float dArc2 = std::fabs(dist - 8.2f) - 0.85f;
+                        const float dAng = (ang - kMaxAng) * dist;
+                        const float dWave1 = std::max(dArc1, dAng);
+                        const float dWave2 = std::max(dArc2, dAng);
+                        d = std::min(d, std::min(dWave1, dWave2));
+                    }
+                }
+            }
+
+            const float cov = smoothCoverage(d, 0.68f);
+            if (cov > 0.01f) blendPixelAA(r, px, py, col, cov);
+        }
+    }
+}
+
+// Render 48x48 RGBA8888 album cover art with smooth rounded corners + subtle cover-tinted rim
+void drawRoundedCoverThumb(
+    Renderer* r,
+    s32 x,
+    s32 y,
+    const std::uint8_t* rgba,
+    s32 dim,
+    float rad,
+    Color rimCol) {
+    if (!rgba || dim <= 0) return;
+
+    for (s32 py = 0; py < dim; ++py) {
+        for (s32 px = 0; px < dim; ++px) {
+            const float cx = static_cast<float>(px) + 0.5f;
+            const float cy = static_cast<float>(py) + 0.5f;
+            const float half = static_cast<float>(dim) * 0.5f;
+            const float sdf = sdRoundedBox(cx, cy, half, half, half, half, rad);
+
+            if (sdf > 0.85f) continue;
+
+            const std::size_t idx = (static_cast<std::size_t>(py) * static_cast<std::size_t>(dim) +
+                                     static_cast<std::size_t>(px)) * 4;
+            u8 pr = static_cast<u8>((rgba[idx + 0] + 8) / 17);
+            u8 pg = static_cast<u8>((rgba[idx + 1] + 8) / 17);
+            u8 pb = static_cast<u8>((rgba[idx + 2] + 8) / 17);
+
+            // Crisp 1px cover-tinted hairline frame around artwork edge
+            if (sdf > -1.05f && sdf <= 0.25f) {
+                pr = static_cast<u8>((static_cast<int>(pr) * 2 + static_cast<int>(rimCol.r)) / 3);
+                pg = static_cast<u8>((static_cast<int>(pg) * 2 + static_cast<int>(rimCol.g)) / 3);
+                pb = static_cast<u8>((static_cast<int>(pb) * 2 + static_cast<int>(rimCol.b)) / 3);
+            }
+
+            const float cov = smoothCoverage(sdf, 0.72f);
+            const u8 pa = static_cast<u8>(std::clamp(static_cast<int>(std::lround(cov * 15.0f)), 0, 15));
+            if (pa == 0) continue;
+            if (pa == 0xF) {
+                r->setPixel(x + px, y + py, Color{pr, pg, pb, 0xF});
+            } else {
+                r->setPixelBlendSrc(x + px, y + py, Color{pr, pg, pb, pa});
+            }
+        }
+    }
 }
 
 // Shared IPC + cover thumbnail + dynamic accent color state inside FoliaNX.ovl
@@ -110,7 +536,6 @@ struct SharedOvlState {
                 static_cast<float>(status.accentG) / 255.0f,
                 static_cast<float>(status.accentB) / 255.0f,
             };
-            // Ensure readable vibrancy on dark overlay panel
             const float lum = rgbLum(targetAcc);
             if (lum < 0.32f) {
                 targetAcc = brightenRgb(targetAcc, 0.35f);
@@ -196,136 +621,6 @@ std::string truncateUtf8(const std::string& s, std::size_t maxChars) {
     return s;
 }
 
-// Crisp software drawing primitives on top of libtesla's RGBA4444 framebuffer
-void fillRoundedRect(Renderer* r, s32 x, s32 y, s32 w, s32 h, s32 rad, Color col) {
-    if (w <= 0 || h <= 0) return;
-    rad = std::min(rad, std::min(w / 2, h / 2));
-    if (rad <= 1) {
-        r->drawRect(x, y, static_cast<s16>(w), static_cast<s16>(h), col);
-        return;
-    }
-    r->drawRect(x + rad, y, static_cast<s16>(w - rad * 2), static_cast<s16>(h), col);
-    r->drawRect(x, y + rad, static_cast<s16>(rad), static_cast<s16>(h - rad * 2), col);
-    r->drawRect(x + w - rad, y + rad, static_cast<s16>(rad), static_cast<s16>(h - rad * 2), col);
-
-    for (s32 dy = 0; dy < rad; ++dy) {
-        const float fy = static_cast<float>(rad - dy) - 0.5f;
-        const s32 dx = static_cast<s32>(std::floor(
-            static_cast<float>(rad) - std::sqrt(std::max(0.0f, static_cast<float>(rad * rad) - fy * fy))));
-        const s32 span = rad - dx;
-        if (span > 0) {
-            r->drawRect(x + dx, y + dy, static_cast<s16>(span), 1, col);
-            r->drawRect(x + w - rad, y + dy, static_cast<s16>(span), 1, col);
-            r->drawRect(x + dx, y + h - 1 - dy, static_cast<s16>(span), 1, col);
-            r->drawRect(x + w - rad, y + h - 1 - dy, static_cast<s16>(span), 1, col);
-        }
-    }
-}
-
-void drawBorderBox(Renderer* r, s32 x, s32 y, s32 w, s32 h, s32 thick, Color col) {
-    if (w <= 0 || h <= 0 || thick <= 0) return;
-    r->drawRect(x, y, static_cast<s16>(w), static_cast<s16>(thick), col);
-    r->drawRect(x, y + h - thick, static_cast<s16>(w), static_cast<s16>(thick), col);
-    r->drawRect(x, y + thick, static_cast<s16>(thick), static_cast<s16>(h - thick * 2), col);
-    r->drawRect(x + w - thick, y + thick, static_cast<s16>(thick), static_cast<s16>(h - thick * 2), col);
-}
-
-void fillCircle(Renderer* r, s32 cx, s32 cy, s32 rad, Color col) {
-    for (s32 dy = -rad; dy <= rad; ++dy) {
-        const s32 dx = static_cast<s32>(std::sqrt(std::max(0, rad * rad - dy * dy)));
-        r->drawRect(cx - dx, cy + dy, static_cast<s16>(dx * 2 + 1), 1, col);
-    }
-}
-
-// Render 48x48 RGBA8888 album cover art with smooth rounded corners + subtle cover-tinted rim
-void drawRoundedCoverThumb(
-    Renderer* r,
-    s32 x,
-    s32 y,
-    const std::uint8_t* rgba,
-    s32 dim,
-    float rad,
-    Color rimCol) {
-    if (!rgba || dim <= 0) return;
-
-    for (s32 py = 0; py < dim; ++py) {
-        for (s32 px = 0; px < dim; ++px) {
-            // Signed distance to rounded-square edge for antialiased corners
-            const float cx = static_cast<float>(px) + 0.5f;
-            const float cy = static_cast<float>(py) + 0.5f;
-            const float half = static_cast<float>(dim) * 0.5f;
-            const float qx = std::fabs(cx - half) - (half - rad);
-            const float qy = std::fabs(cy - half) - (half - rad);
-            const float outDist = std::sqrt(std::max(qx, 0.0f) * std::max(qx, 0.0f) +
-                                            std::max(qy, 0.0f) * std::max(qy, 0.0f));
-            const float inDist = std::min(std::max(qx, qy), 0.0f);
-            const float sdf = outDist + inDist - rad;
-
-            if (sdf > 0.8f) continue;
-
-            const std::size_t idx = (static_cast<std::size_t>(py) * static_cast<std::size_t>(dim) +
-                                     static_cast<std::size_t>(px)) * 4;
-            u8 pr = static_cast<u8>((rgba[idx + 0] + 8) / 17);
-            u8 pg = static_cast<u8>((rgba[idx + 1] + 8) / 17);
-            u8 pb = static_cast<u8>((rgba[idx + 2] + 8) / 17);
-
-            // Crisp 1px cover-tinted hairline frame around artwork edge
-            if (sdf > -1.05f && sdf <= 0.25f) {
-                pr = static_cast<u8>((static_cast<int>(pr) * 2 + static_cast<int>(rimCol.r)) / 3);
-                pg = static_cast<u8>((static_cast<int>(pg) * 2 + static_cast<int>(rimCol.g)) / 3);
-                pb = static_cast<u8>((static_cast<int>(pb) * 2 + static_cast<int>(rimCol.b)) / 3);
-            }
-
-            const float cov = std::clamp(0.75f - sdf, 0.0f, 1.0f);
-            const u8 pa = static_cast<u8>(std::clamp(static_cast<int>(std::lround(cov * 15.0f)), 0, 15));
-            if (pa == 0) continue;
-            if (pa == 0xF) {
-                r->setPixel(x + px, y + py, Color{pr, pg, pb, 0xF});
-            } else {
-                r->setPixelBlendSrc(x + px, y + py, Color{pr, pg, pb, pa});
-            }
-        }
-    }
-}
-
-void drawPlayTriangle(Renderer* r, s32 cx, s32 cy, s32 halfH, Color col) {
-    for (s32 dy = -halfH; dy <= halfH; ++dy) {
-        const s32 len = std::max(1, (halfH - std::abs(dy)) * 15 / 10);
-        r->drawRect(cx - halfH / 2 + 2, cy + dy, static_cast<s16>(len), 1, col);
-    }
-}
-
-void drawPauseBars(Renderer* r, s32 cx, s32 cy, s32 halfH, Color col) {
-    const s32 bw = std::max(3, halfH / 2);
-    r->drawRect(cx - bw - 3, cy - halfH, static_cast<s16>(bw), static_cast<s16>(halfH * 2), col);
-    r->drawRect(cx + 3, cy - halfH, static_cast<s16>(bw), static_cast<s16>(halfH * 2), col);
-}
-
-void drawPrevIcon(Renderer* r, s32 cx, s32 cy, Color col) {
-    r->drawRect(cx - 8, cy - 7, 3, 14, col);
-    for (s32 dy = -6; dy <= 6; ++dy) {
-        const s32 len = std::max(1, (6 - std::abs(dy)) * 14 / 10);
-        r->drawRect(cx + 6 - len, cy + dy, static_cast<s16>(len), 1, col);
-    }
-}
-
-void drawNextIcon(Renderer* r, s32 cx, s32 cy, Color col) {
-    for (s32 dy = -6; dy <= 6; ++dy) {
-        const s32 len = std::max(1, (6 - std::abs(dy)) * 14 / 10);
-        r->drawRect(cx - 6, cy + dy, static_cast<s16>(len), 1, col);
-    }
-    r->drawRect(cx + 5, cy - 7, 3, 14, col);
-}
-
-void drawSpeakerIcon(Renderer* r, s32 x, s32 y, Color col) {
-    r->drawRect(x, y + 4, 4, 8, col);
-    for (s32 i = 0; i < 6; ++i) {
-        r->drawRect(x + 4 + i, y + 4 - i / 2, 1, static_cast<s16>(8 + i), col);
-    }
-    r->drawRect(x + 12, y + 4, 2, 8, col);
-    r->drawRect(x + 16, y + 2, 2, 12, col);
-}
-
 const char* sourceBadgeText(std::uint8_t srcId) {
     switch (static_cast<folia::SourceId>(srcId)) {
         case folia::SourceId::Netease:   return "云";
@@ -367,29 +662,33 @@ public:
             const auto& st = g_ovl.status;
             const RgbF accF = g_ovl.curAccent;
             const RgbF hiF  = g_ovl.curHighlight;
+            const RgbF brightF  = brightenRgb(accF, 0.30f);
+            const RgbF trackBgF = mixRgb({0.20f, 0.21f, 0.26f}, accF, 0.16f);
+            const RgbF btnBgF   = {0.21f, 0.22f, 0.27f};
+            const RgbF btnTintF = mixRgb({0.18f, 0.19f, 0.24f}, accF, 0.26f);
+            const RgbF srcF     = sourceDefaultAccent(st.sourceId);
+            const RgbF tealF    = {0.16f, 0.85f, 0.72f};
+            const RgbF cardBgF  = {0.08f, 0.085f, 0.13f};
+            const RgbF focusBgF = mixRgb({0.07f, 0.08f, 0.12f}, accF, 0.14f);
+            const RgbF whiteF   = {1.0f, 1.0f, 1.0f};
+            const RgbF subIconF = {0.65f, 0.68f, 0.74f};
+
             const Color dynAccent    = rgbToTsl(accF);
             const Color dynHighlight = rgbToTsl(hiF);
-            const Color dynBright    = rgbToTsl(brightenRgb(accF, 0.30f));
-            const Color dynTrackBg   = rgbToTsl(mixRgb({0.20f, 0.21f, 0.26f}, accF, 0.16f));
-            const Color dynBtnTint   = rgbToTsl(mixRgb({0.14f, 0.15f, 0.20f}, accF, 0.22f));
-            const Color srcColor     = rgbToTsl(sourceDefaultAccent(st.sourceId));
-
-            const Color teal{0x2, 0xD, 0xB, 0xF};
+            const Color teal         = rgbToTsl(tealF);
             const Color white{0xF, 0xF, 0xF, 0xF};
             const Color subText{0x9, 0xA, 0xB, 0xF};
             const Color dimText{0x6, 0x7, 0x8, 0xF};
-            const Color cardBg{0x1, 0x1, 0x2, 0xF};
-            const Color focusRowBg = rgbToTsl(mixRgb({0.07f, 0.08f, 0.12f}, accF, 0.14f));
 
             // High-contrast glyph color on the dynamic-colored Play/Pause button
-            const Color playIconCol = (rgbLum(accF) > 0.72f) ? Color{0x1, 0x1, 0x2, 0xF} : white;
+            const RgbF playIconF = (rgbLum(accF) > 0.72f) ? RgbF{0.08f, 0.08f, 0.12f} : whiteF;
 
-            // 1. Header: Album cover thumbnail (or platform fallback badge) in front of platform name
+            // 1. Header: Anti-aliased 48x48 album cover (or fallback platform badge) before platform name
             const s32 artX = 20, artY = 18, artDim = static_cast<s32>(folia::kBgCoverDim);
             if (g_ovl.connected && g_ovl.hasCoverArt) {
                 drawRoundedCoverThumb(r, artX, artY, g_ovl.coverRgba.data(), artDim, 10.0f, dynHighlight);
             } else {
-                fillRoundedRect(r, artX, artY, artDim, artDim, 10, srcColor);
+                drawRoundedCardAA(r, artX, artY, artDim, artDim, 10.0f, srcF, 1.0f, 0.0f, srcF);
                 const char* badge = sourceBadgeText(st.sourceId);
                 const auto [bw, bh] = r->drawString(badge, false, 0, 0, 22.0f, tsl::style::color::ColorTransparent);
                 (void)bh;
@@ -401,8 +700,8 @@ public:
                 : "FoliaNX 后台";
             r->drawString(srcTitle, false, 80, 42, 23.0f, white);
 
-            // Platform accent dot + subtitle (e.g. "后台播放器 · 无损")
-            fillCircle(r, 85, 58, 4, srcColor);
+            // Anti-aliased platform accent dot + subtitle
+            drawCircleAA(r, 85.0f, 58.0f, 3.8f, srcF, 1.0f);
             std::string subHdr = "后台播放器";
             if (g_ovl.connected && st.queueCount > 0) {
                 const auto q = static_cast<folia::AudioQuality>(std::clamp<int>(st.audioQuality, 0, 4));
@@ -411,8 +710,7 @@ public:
             r->drawString(subHdr.c_str(), false, 95, 64, 14.0f, subText);
 
             if (!g_ovl.connected) {
-                fillRoundedRect(r, 20, 96, 408, 156, 12, cardBg);
-                drawBorderBox(r, 20, 96, 408, 156, 2, Color{0xE, 0x4, 0x4, 0xF});
+                drawRoundedCardAA(r, 20, 96, 408, 156, 12.0f, cardBgF, 0.92f, 2.0f, {0.92f, 0.28f, 0.30f});
                 r->drawString("未检测到后台模块 (folia-sys)", false, 36, 134, 20.0f, white);
                 r->drawString("请在 Ultrahand「系统模块」中开启", false, 36, 168, 16.0f, subText);
                 r->drawString("「FoliaNX 后台播放」后自动连接。", false, 36, 194, 16.0f, subText);
@@ -444,16 +742,16 @@ public:
             }
             r->drawString(truncateUtf8(metaBuf, 28).c_str(), false, 22, 130, 15.0f, subText);
 
-            // 2. Framed Transport Control Deck (cover-driven progress bar + play/pause styling)
+            // 2. Anti-Aliased Rounded Transport Control Deck (seamless rounded border!)
             const s32 deckX = 20, deckY = 152, deckW = 408, deckH = 178;
-            fillRoundedRect(r, deckX, deckY, deckW, deckH, 12, cardBg);
-            if (focusRow_ == RowDeck) {
-                drawBorderBox(r, deckX, deckY, deckW, deckH, 3, dynHighlight);
-            } else {
-                drawBorderBox(r, deckX, deckY, deckW, deckH, 1, dynTrackBg);
-            }
+            drawRoundedCardAA(
+                r, deckX, deckY, deckW, deckH, 13.0f,
+                cardBgF, 0.90f,
+                (focusRow_ == RowDeck) ? 2.4f : 1.2f,
+                (focusRow_ == RowDeck) ? hiF : trackBgF,
+                (focusRow_ == RowDeck) ? 0.95f : 0.70f);
 
-            // Time labels & cover-colored progress bar
+            // Time labels & silky anti-aliased pill progress bar
             const std::string posStr = fmtTime(st.positionSec);
             const std::string durStr = fmtTime(st.durationSec);
             r->drawString(posStr.c_str(), false, deckX + 18, deckY + 32, 15.0f, subText);
@@ -464,56 +762,62 @@ public:
             const s32 barX = deckX + 18, barY = deckY + 48, barW = deckW - 36;
             const double frac = (st.durationSec > 0.5) ? std::clamp(st.positionSec / st.durationSec, 0.0, 1.0) : 0.0;
             const s32 fillW = static_cast<s32>(barW * frac);
-            fillRoundedRect(r, barX, barY, barW, 7, 3, dynTrackBg);
+            drawPillTrackAA(r, barX, barY, barW, 6, trackBgF, 0.95f);
             if (fillW > 0) {
-                fillRoundedRect(r, barX, barY, std::max<s32>(fillW, 6), 7, 3, dynAccent);
-                // Glossy top sheen line on filled progress track
-                if (fillW >= 8) {
-                    r->drawRect(barX + 2, barY + 1, static_cast<s16>(fillW - 4), 2, dynBright);
-                }
+                drawPillTrackAA(r, barX, barY, std::max<s32>(fillW, 6), 6, accF, 1.0f);
             }
-            const bool seekFocused = (focusRow_ == RowDeck && deckSubIdx_ == 3);
-            if (seekFocused) {
-                fillCircle(r, barX + fillW, barY + 3, 10, dynHighlight);
-            }
-            fillCircle(r, barX + fillW, barY + 3, seekFocused ? 8 : 7, white);
-            fillCircle(r, barX + fillW, barY + 3, seekFocused ? 5 : 4, dynAccent);
 
-            // Prev / Play-Pause / Next circular buttons
-            const s32 btnY = deckY + 104;
-            const s32 prevCx = deckX + 78;
-            const s32 playCx = deckX + deckW / 2;
-            const s32 nextCx = deckX + deckW - 78;
+            const bool seekFocused = (focusRow_ == RowDeck && deckSubIdx_ == 3);
+            drawSliderKnobAA(
+                r,
+                static_cast<float>(barX + fillW), static_cast<float>(barY) + 3.0f,
+                seekFocused ? 4.4f : 3.6f,
+                seekFocused ? 3.4f : 2.8f,
+                seekFocused,
+                accF, hiF);
+
+            // Prev / Play-Pause / Next single-pass SDF anti-aliased buttons & vector icons
+            const float btnY = static_cast<float>(deckY + 104);
+            const float prevCx = static_cast<float>(deckX + 78);
+            const float playCx = static_cast<float>(deckX + deckW / 2);
+            const float nextCx = static_cast<float>(deckX + deckW - 78);
 
             const bool prevSel = (focusRow_ == RowDeck && deckSubIdx_ == 0);
             const bool playSel = (focusRow_ == RowDeck && deckSubIdx_ == 1);
             const bool nextSel = (focusRow_ == RowDeck && deckSubIdx_ == 2);
 
-            if (prevSel) fillCircle(r, prevCx, btnY, 26, dynHighlight);
-            fillCircle(r, prevCx, btnY, 22, prevSel ? dynBtnTint : Color{0x3, 0x3, 0x4, 0xF});
-            drawPrevIcon(r, prevCx, btnY, white);
-            r->drawString("上一首", false, prevCx - 22, btnY + 42, 14.0f, prevSel ? white : subText);
+            drawCircleButtonAA(
+                r, prevCx, btnY,
+                21.5f, prevSel ? 2.2f : 1.0f, prevSel ? 3.5f : 0.0f,
+                prevSel ? btnTintF : btnBgF,
+                prevSel ? hiF : brightenRgb(btnBgF, 0.12f),
+                hiF, true);
+            drawPrevIconAA(r, prevCx, btnY, whiteF);
+            r->drawString("上一首", false, static_cast<s32>(prevCx) - 22, static_cast<s32>(btnY) + 42, 14.0f, prevSel ? white : subText);
 
-            // Center Play/Pause button dynamically styled from album cover palette!
-            if (playSel) {
-                fillCircle(r, playCx, btnY, 34, white);
-                fillCircle(r, playCx, btnY, 32, dynHighlight);
-            } else {
-                fillCircle(r, playCx, btnY, 30, dynBright);
-            }
-            fillCircle(r, playCx, btnY, 28, dynAccent);
+            // Center Play/Pause button: single-pass smooth shaded circle + clean focus halo
+            drawCircleButtonAA(
+                r, playCx, btnY,
+                27.5f, playSel ? 2.5f : 1.4f, playSel ? 4.5f : 1.5f,
+                accF,
+                playSel ? whiteF : brightF,
+                hiF, true);
             if (pst == folia::BgPlayState::Playing) {
-                drawPauseBars(r, playCx, btnY, 10, playIconCol);
+                drawPauseIconAA(r, playCx, btnY, 9.5f, playIconF);
             } else {
-                drawPlayTriangle(r, playCx, btnY, 11, playIconCol);
+                drawPlayIconAA(r, playCx, btnY, 15.5f, playIconF);
             }
             const char* ppText = (pst == folia::BgPlayState::Playing) ? "暂停" : "播放";
-            r->drawString(ppText, false, playCx - 15, btnY + 44, 14.0f, playSel ? white : subText);
+            r->drawString(ppText, false, static_cast<s32>(playCx) - 15, static_cast<s32>(btnY) + 44, 14.0f, playSel ? white : subText);
 
-            if (nextSel) fillCircle(r, nextCx, btnY, 26, dynHighlight);
-            fillCircle(r, nextCx, btnY, 22, nextSel ? dynBtnTint : Color{0x3, 0x3, 0x4, 0xF});
-            drawNextIcon(r, nextCx, btnY, white);
-            r->drawString("下一首", false, nextCx - 22, btnY + 42, 14.0f, nextSel ? white : subText);
+            drawCircleButtonAA(
+                r, nextCx, btnY,
+                21.5f, nextSel ? 2.2f : 1.0f, nextSel ? 3.5f : 0.0f,
+                nextSel ? btnTintF : btnBgF,
+                nextSel ? hiF : brightenRgb(btnBgF, 0.12f),
+                hiF, true);
+            drawNextIconAA(r, nextCx, btnY, whiteF);
+            r->drawString("下一首", false, static_cast<s32>(nextCx) - 22, static_cast<s32>(btnY) + 42, 14.0f, nextSel ? white : subText);
 
             const char* deckHint = seekFocused
                 ? "←/→ 快退/快进 10 秒 · ↑/↓ 切焦点"
@@ -522,15 +826,14 @@ public:
 
             // 3. Volume Mixing Section (音乐音量 follows dynamic cover color; 游戏音量 uses Switch teal)
             const s32 secY = 358;
-            r->drawRect(22, secY - 14, 3, 18, dynAccent);
+            drawPillTrackAA(r, 22, secY - 14, 4, 18, accF, 1.0f);
             r->drawString("音量混合", false, 34, secY + 2, 16.0f, subText);
 
-            auto drawVolumeRow = [&](s32 ry, const char* label, float val, bool focused, bool available, Color barCol) {
+            auto drawVolumeRow = [&](s32 ry, const char* label, float val, bool focused, bool available, const RgbF& barF, Color txtCol) {
                 if (focused) {
-                    fillRoundedRect(r, 20, ry, 408, 68, 8, focusRowBg);
-                    drawBorderBox(r, 20, ry, 408, 68, 2, dynHighlight);
+                    drawRoundedCardAA(r, 20, ry, 408, 68, 10.0f, focusBgF, 0.90f, 2.0f, hiF, 0.92f);
                 }
-                drawSpeakerIcon(r, 32, ry + 26, focused ? white : subText);
+                drawSpeakerIconAA(r, 31.0f, static_cast<float>(ry + 35), focused ? whiteF : subIconF, val > 0.01f);
                 r->drawString(label, false, 64, ry + 27, 17.0f, white);
 
                 char pct[32];
@@ -541,25 +844,29 @@ public:
                 }
                 const auto [pw, ph] = r->drawString(pct, false, 0, 0, 16.0f, tsl::style::color::ColorTransparent);
                 (void)ph;
-                r->drawString(pct, false, 412 - static_cast<s32>(pw), ry + 27, 16.0f, available ? barCol : dimText);
+                r->drawString(pct, false, 412 - static_cast<s32>(pw), ry + 27, 16.0f, available ? txtCol : dimText);
 
                 const s32 sx = 64, sy = ry + 47, sw = 348;
                 const s32 fw = static_cast<s32>(std::clamp(val, 0.0f, 1.0f) * sw);
-                fillRoundedRect(r, sx, sy, sw, 6, 3, Color{0x3, 0x3, 0x4, 0xF});
-                if (fw > 0) fillRoundedRect(r, sx, sy, std::max<s32>(fw, 6), 6, 3, barCol);
-                fillCircle(r, sx + fw, sy + 3, focused ? 8 : 6, white);
-                fillCircle(r, sx + fw, sy + 3, focused ? 4 : 3, barCol);
+                drawPillTrackAA(r, sx, sy, sw, 6, {0.22f, 0.23f, 0.28f}, 0.95f);
+                if (fw > 0) drawPillTrackAA(r, sx, sy, std::max<s32>(fw, 6), 6, barF, 1.0f);
+                drawSliderKnobAA(
+                    r,
+                    static_cast<float>(sx + fw), static_cast<float>(sy) + 3.0f,
+                    focused ? 4.0f : 3.2f,
+                    focused ? 3.2f : 2.6f,
+                    focused,
+                    barF, hiF);
             };
 
-            drawVolumeRow(374, "音乐音量", st.musicVolume, focusRow_ == RowMusicVol, true, dynAccent);
+            drawVolumeRow(374, "音乐音量", st.musicVolume, focusRow_ == RowMusicVol, true, accF, dynAccent);
             drawVolumeRow(452, "游戏音量", st.gameVolume, focusRow_ == RowGameVol,
-                          st.gameAudioAvailable != 0 || st.gameVolume >= 0.0f, teal);
+                          st.gameAudioAvailable != 0 || st.gameVolume >= 0.0f, tealF, teal);
 
             // 4. Loop Mode & Local Quick-Load rows
             auto drawSimpleRow = [&](s32 ry, const char* leftTxt, const char* rightTxt, bool focused) {
                 if (focused) {
-                    fillRoundedRect(r, 20, ry, 408, 46, 8, focusRowBg);
-                    drawBorderBox(r, 20, ry, 408, 46, 2, dynHighlight);
+                    drawRoundedCardAA(r, 20, ry, 408, 46, 10.0f, focusBgF, 0.90f, 2.0f, hiF, 0.92f);
                 }
                 r->drawString(leftTxt, false, 32, ry + 30, 17.0f, white);
                 const auto [rw, rh] = r->drawString(rightTxt, false, 0, 0, 16.0f, tsl::style::color::ColorTransparent);
@@ -596,8 +903,10 @@ public:
             const s32 ty = static_cast<s32>(touchPos.y);
             if (ty >= 186 && ty <= 220 && tx >= 34 && tx <= 414 && g_ovl.status.durationSec > 1.0) {
                 const double frac = std::clamp(static_cast<double>(tx - 38) / 372.0, 0.0, 1.0);
-                g_ovl.ipc.seekSeconds(frac * g_ovl.status.durationSec);
-                g_ovl.lastPoll = {};
+                const double target = frac * g_ovl.status.durationSec;
+                g_ovl.status.positionSec = target;
+                g_ovl.ipc.seekSeconds(target);
+                g_ovl.lastPoll = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
                 wasTouching_ = true;
                 return true;
             }
@@ -670,9 +979,11 @@ public:
             const int dir = rightPressed ? 1 : -1;
             if (focusRow_ == RowDeck) {
                 if (deckSubIdx_ == 3) {
-                    const double next = std::max(0.0, g_ovl.status.positionSec + dir * 10.0);
+                    const double dur = g_ovl.status.durationSec;
+                    const double next = std::clamp(g_ovl.status.positionSec + dir * 10.0, 0.0, dur > 0.5 ? dur - 0.5 : 36000.0);
+                    g_ovl.status.positionSec = next;
                     g_ovl.ipc.seekSeconds(next);
-                    g_ovl.lastPoll = {};
+                    g_ovl.lastPoll = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
                 } else {
                     deckSubIdx_ = std::clamp(deckSubIdx_ + dir, 0, 2);
                 }

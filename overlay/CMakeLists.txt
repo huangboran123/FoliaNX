@@ -53,7 +53,7 @@ set(OVL "${CMAKE_CURRENT_BINARY_DIR}/FoliaNX.ovl")
 set(OVL_NACP "${CMAKE_CURRENT_BINARY_DIR}/FoliaNX.nacp")
 
 add_custom_command(OUTPUT "${OVL}"
-    COMMAND "${DKP}/tools/bin/nacptool" --create "FoliaNX" "FoliaNX" "0.1.0" "${OVL_NACP}"
+    COMMAND "${DKP}/tools/bin/nacptool" --create "FoliaNX" "FoliaNX" "0.1.1" "${OVL_NACP}"
     COMMAND "${DKP}/tools/bin/elf2nro" "$<TARGET_FILE:folia_ovl>" "${OVL}" "--nacp=${OVL_NACP}"
     DEPENDS folia_ovl
     VERBATIM

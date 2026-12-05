@@ -34,12 +34,39 @@ constexpr const char* kVaultLocalKey = "FoliaNX-Switch-Local-Session-Key-v1";
 constexpr std::size_t kMaxCoverCacheEntries = 64;
 constexpr int kMaxThumbDim = 256;
 
-std::string serializeQueueForBg(const std::vector<Track>& tracks) {
+constexpr std::size_t kBgQueueWindowMax = 200;
+constexpr std::size_t kBgQueueJsonCap   = 460 * 1024;
+
+struct BgQueueSlice {
+    std::vector<Track> tracks;
+    std::string json;
+    int mappedIndex = 0;
+};
+
+// Build a <=200-track sliding window centered around `startIndex` so large 300+ song playlists
+// NEVER lose or shift the user's selected track index between FoliaNX.nro and folia-sys!
+BgQueueSlice buildBgQueueSlice(const std::vector<Track>& allTracks, int startIndex) {
+    BgQueueSlice out;
+    if (allTracks.empty()) return out;
+
+    const int total = static_cast<int>(allTracks.size());
+    const int clampedStart = std::clamp(startIndex, 0, total - 1);
+    int winStart = 0;
+    int winEnd = total;
+    if (total > static_cast<int>(kBgQueueWindowMax)) {
+        winStart = std::max(0, std::min(clampedStart - 50, total - static_cast<int>(kBgQueueWindowMax)));
+        winEnd = winStart + static_cast<int>(kBgQueueWindowMax);
+    }
+
+    // Serialize while staying strictly below the 512 KiB IPC buffer limit; always keep the selected track!
     nlohmann::json arr = nlohmann::json::array();
-    const std::size_t limit = std::min<std::size_t>(tracks.size(), 256);
-    for (std::size_t i = 0; i < limit; ++i) {
-        const Track& t = tracks[i];
-        arr.push_back(nlohmann::json{
+    std::size_t approxBytes = 2;
+    int newStart = clampedStart - winStart;
+    out.tracks.reserve(static_cast<std::size_t>(winEnd - winStart));
+
+    for (int i = winStart; i < winEnd; ++i) {
+        const Track& t = allTracks[static_cast<std::size_t>(i)];
+        nlohmann::json item{
             {"source", static_cast<int>(t.source)},
             {"id", t.id},
             {"title", t.title},
@@ -52,9 +79,48 @@ std::string serializeQueueForBg(const std::vector<Track>& tracks) {
             {"durationSec", t.durationSec},
             {"playable", t.playable},
             {"isVip", t.isVip},
-        });
+        };
+        const std::size_t est = item.dump().size() + 1;
+        if (!out.tracks.empty() && approxBytes + est > kBgQueueJsonCap) {
+            if (i <= clampedStart) {
+                // Selected track didn't fit yet — fall back to a compact slice starting right at clampedStart!
+                out.tracks.clear();
+                arr = nlohmann::json::array();
+                approxBytes = 2;
+                newStart = 0;
+                for (int j = clampedStart; j < winEnd; ++j) {
+                    const Track& tj = allTracks[static_cast<std::size_t>(j)];
+                    nlohmann::json ij{
+                        {"source", static_cast<int>(tj.source)},
+                        {"id", tj.id},
+                        {"title", tj.title},
+                        {"artist", tj.artist},
+                        {"album", tj.album},
+                        {"coverUrl", tj.coverUrl},
+                        {"localPath", tj.localPath},
+                        {"extraMid", tj.extraMid},
+                        {"mediaMid", tj.mediaMid},
+                        {"durationSec", tj.durationSec},
+                        {"playable", tj.playable},
+                        {"isVip", tj.isVip},
+                    };
+                    const std::size_t estJ = ij.dump().size() + 1;
+                    if (!out.tracks.empty() && approxBytes + estJ > kBgQueueJsonCap) break;
+                    approxBytes += estJ;
+                    out.tracks.push_back(tj);
+                    arr.push_back(std::move(ij));
+                }
+            }
+            break;
+        }
+        approxBytes += est;
+        out.tracks.push_back(t);
+        arr.push_back(std::move(item));
     }
-    return arr.dump();
+
+    out.mappedIndex = out.tracks.empty() ? 0 : std::clamp(newStart, 0, static_cast<int>(out.tracks.size()) - 1);
+    out.json = arr.dump();
+    return out;
 }
 
 std::vector<Track> deserializeQueueFromBg(const std::string& jsonUtf8) {
@@ -548,6 +614,10 @@ void FoliaAppController::importBgQueueSnapshot() {
 }
 
 void FoliaAppController::pollBgServiceOnUi(float dtSec) {
+    if (bgSeekHoldTimer_ > 0.0f) {
+        bgSeekHoldTimer_ = std::max(0.0f, bgSeekHoldTimer_ - dtSec);
+    }
+
     if (static_cast<BgPlayState>(bgStatus_.playState) == BgPlayState::Playing) {
         bgSmoothPosSec_ += static_cast<double>(dtSec);
         if (bgStatus_.durationSec > 0.5 && bgSmoothPosSec_ > bgStatus_.durationSec) {
@@ -565,9 +635,19 @@ void FoliaAppController::pollBgServiceOnUi(float dtSec) {
         return;
     }
     bgStatus_ = st;
-    if (std::abs(bgSmoothPosSec_ - st.positionSec) > 0.35 ||
-        static_cast<BgPlayState>(st.playState) != BgPlayState::Playing) {
-        bgSmoothPosSec_ = st.positionSec;
+
+    // Smooth clock convergence with anti-bounce Seek hold window (eliminates seek snap-back & 0.35s drift!)
+    if (bgSeekHoldTimer_ <= 0.0f) {
+        if (static_cast<BgPlayState>(st.playState) != BgPlayState::Playing) {
+            bgSmoothPosSec_ = st.positionSec;
+        } else {
+            const double err = st.positionSec - bgSmoothPosSec_;
+            if (std::abs(err) > 0.60) {
+                bgSmoothPosSec_ = st.positionSec; // External seek (e.g. from FoliaNX.ovl): snap immediately
+            } else {
+                bgSmoothPosSec_ += err * 0.35;    // Gentle convergence keeps lyric clock within <50ms of heard audio
+            }
+        }
     }
     loopMode_ = static_cast<LoopMode>(std::clamp<int>(st.loopMode, 0, 2));
 
@@ -638,26 +718,115 @@ void FoliaAppController::adjustMasterVolume(float delta) {
     audio_.setDspParams(dsp);
 }
 
+bool FoliaAppController::pushForegroundQueueToBg(double startPosSec, bool autoPlay) {
+    if (!bgConnected_) return false;
+
+    std::vector<Track> curQ;
+    int curIdx = -1;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        curQ = queue_;
+        curIdx = queueIndex_;
+    }
+    if (curQ.empty() || curIdx < 0 || curIdx >= static_cast<int>(curQ.size())) {
+        return false;
+    }
+
+    BgQueueSlice slice = buildBgQueueSlice(curQ, curIdx);
+    if (slice.tracks.empty() || slice.json.empty()) return false;
+
+    bgClient_.setAudioQuality(static_cast<std::uint32_t>(preferredQuality_));
+    bgClient_.setLoopMode(static_cast<BgLoopMode>(static_cast<int>(loopMode_)));
+    bgClient_.setLyricOffsetMs(lyricOffsetMs_);
+
+    std::uint32_t outRev = 0;
+    const double clampedPos = std::max(0.0, startPosSec);
+    if (!bgClient_.setQueueJson(slice.json, static_cast<std::uint32_t>(slice.mappedIndex), autoPlay, clampedPos, &outRev)) {
+        return false;
+    }
+
+    const Track target = slice.tracks[static_cast<std::size_t>(slice.mappedIndex)];
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        queue_ = std::move(slice.tracks);
+        queueIndex_ = slice.mappedIndex;
+        statusBanner_ = autoPlay ? ("已移交后台续播: " + target.title) : ("已同步队列至后台: " + target.title);
+    }
+    lastSyncedBgRev_ = outRev;
+    lastSyncedBgTrackId_ = target.id + "|" + target.title;
+    bgStatus_.queueRevision = outRev;
+    bgStatus_.queueIndex = slice.mappedIndex;
+    bgStatus_.queueCount = static_cast<std::int32_t>(queue_.size());
+    bgStatus_.playState = static_cast<std::uint8_t>(autoPlay ? BgPlayState::Loading : BgPlayState::Idle);
+    bgStatus_.positionSec = clampedPos;
+    if (target.durationSec > 0.0) bgStatus_.durationSec = target.durationSec;
+    bgSmoothPosSec_ = clampedPos;
+    bgSeekHoldTimer_ = autoPlay ? 1.2f : 0.0f;
+    bgPollTimer_ = 0.0f;
+    return true;
+}
+
 bool FoliaAppController::reconnectBgSysmodule() {
-    if (bgConnected_) {
-        bgClient_.reloadVault();
-        bgClient_.setAudioQuality(static_cast<std::uint32_t>(preferredQuality_));
-        bgPollTimer_ = 0.12f;
+    // Capture foreground playback state BEFORE touching built-in audio_ so active foreground
+    // music can seamlessly hand off its exact song & timestamp to folia-sys!
+    const bool fgWasPlaying = audio_.isPlaying();
+    const bool fgHasActiveAudio = audio_.isPlaying() || audio_.isPaused();
+    const double fgPosSec = audio_.currentTimeSec();
+    const bool fgHasTrack = currentTrack().has_value();
+
+    if (!bgConnected_) {
+        bgConnected_ = bgClient_.connect();
+        if (!bgConnected_) return false;
+    }
+
+    BgStatus st{};
+    if (!bgClient_.getStatus(st)) {
+        bgClient_.disconnect();
+        bgConnected_ = false;
+        return false;
+    }
+
+    bgStatus_ = st;
+    bgClient_.reloadVault();
+    bgClient_.setAudioQuality(static_cast<std::uint32_t>(preferredQuality_));
+    bgClient_.setLyricOffsetMs(lyricOffsetMs_);
+
+    const auto bgState = static_cast<BgPlayState>(st.playState);
+    const bool bgActivelyPlaying = (bgState == BgPlayState::Playing || bgState == BgPlayState::Loading);
+
+    if (bgActivelyPlaying) {
+        // Case 1: Background is already playing/loading -> stop local engine and immediately adopt background!
+        audio_.stop();
+        bgSmoothPosSec_ = st.positionSec;
+        bgSeekHoldTimer_ = 0.0f;
+        loopMode_ = static_cast<LoopMode>(std::clamp<int>(st.loopMode, 0, 2));
+        importBgQueueSnapshot();
         return true;
     }
-    bgConnected_ = bgClient_.connect();
-    if (bgConnected_) {
+
+    if (fgHasActiveAudio && fgHasTrack) {
+        // Case 2: Foreground built-in engine was actively playing/paused while background is Idle/Paused
+        // -> hand off Foreground's EXACT queue, song & playback second to folia-sys, then stop local engine!
         audio_.stop();
-        if (bgClient_.getStatus(bgStatus_)) {
-            bgSmoothPosSec_ = bgStatus_.positionSec;
-            loopMode_ = static_cast<LoopMode>(std::clamp<int>(bgStatus_.loopMode, 0, 2));
+        if (pushForegroundQueueToBg(fgPosSec, fgWasPlaying)) {
+            return true;
+        }
+    }
+
+    // Case 3: Neither engine is actively playing -> reconcile queue without leaving UI & overlay out of sync
+    audio_.stop();
+    if (st.queueCount > 0) {
+        const std::string trackKey = std::string(st.trackId) + "|" + std::string(st.title);
+        if (!fgHasTrack || st.queueRevision != lastSyncedBgRev_ || trackKey != lastSyncedBgTrackId_) {
+            bgSmoothPosSec_ = st.positionSec;
+            bgSeekHoldTimer_ = 0.0f;
+            loopMode_ = static_cast<LoopMode>(std::clamp<int>(st.loopMode, 0, 2));
             importBgQueueSnapshot();
         }
-        bgClient_.setAudioQuality(static_cast<std::uint32_t>(preferredQuality_));
-        bgClient_.setLyricOffsetMs(lyricOffsetMs_);
-        bgClient_.reloadVault();
+    } else if (fgHasTrack) {
+        pushForegroundQueueToBg(0.0, false);
     }
-    return bgConnected_;
+    return true;
 }
 
 void FoliaAppController::adjustLyricOffsetMs(int deltaMs) {
@@ -775,6 +944,41 @@ void FoliaAppController::cycleLoopMode() {
 void FoliaAppController::playQueue(const std::vector<Track>& tracks, int startIndex) {
     if (tracks.empty()) return;
     int idx = std::clamp(startIndex, 0, static_cast<int>(tracks.size()) - 1);
+
+    if (bgConnected_) {
+        BgQueueSlice slice = buildBgQueueSlice(tracks, idx);
+        std::uint32_t outRev = 0;
+        if (!slice.tracks.empty() && !slice.json.empty() &&
+            bgClient_.setQueueJson(slice.json, static_cast<std::uint32_t>(slice.mappedIndex), true, 0.0, &outRev)) {
+            audio_.stop(); // Guarantee local engine is silent while folia-sys plays
+            Track target = slice.tracks[static_cast<std::size_t>(slice.mappedIndex)];
+            std::uint64_t gen = 0;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                queue_ = std::move(slice.tracks);
+                queueIndex_ = slice.mappedIndex;
+                statusBanner_ = "后台播放中: " + target.title;
+                gen = playGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
+            }
+            lastSyncedBgRev_ = outRev;
+            lastSyncedBgTrackId_ = target.id + "|" + target.title;
+            bgStatus_.queueRevision = outRev;
+            bgStatus_.queueIndex = slice.mappedIndex;
+            bgStatus_.queueCount = static_cast<std::int32_t>(queue_.size());
+            bgStatus_.playState = static_cast<std::uint8_t>(BgPlayState::Loading);
+            bgStatus_.positionSec = 0.0;
+            if (target.durationSec > 0.0) bgStatus_.durationSec = target.durationSec;
+            bgSmoothPosSec_ = 0.0;
+            bgSeekHoldTimer_ = 0.8f;
+            bgPollTimer_ = 0.0f;
+            playWorker_.post([this, target, gen]() { fetchCoverAndLyricsWorker(target, gen); }, true);
+            return;
+        }
+        // Explicitly disconnect before falling back to local audio_ so dual-engine split-brain can NEVER occur!
+        bgClient_.disconnect();
+        bgConnected_ = false;
+    }
+
     Track target;
     std::uint64_t gen = 0;
     {
@@ -782,18 +986,8 @@ void FoliaAppController::playQueue(const std::vector<Track>& tracks, int startIn
         queue_ = tracks;
         queueIndex_ = idx;
         target = queue_[idx];
-        statusBanner_ = bgConnected_ ? ("后台播放中: " + target.title) : ("正在解析音源: " + target.title);
+        statusBanner_ = "正在解析音源: " + target.title;
         gen = playGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    }
-    if (bgConnected_) {
-        const std::string qJson = serializeQueueForBg(tracks);
-        if (bgClient_.setQueueJson(qJson, static_cast<std::uint32_t>(idx), true)) {
-            bgSmoothPosSec_ = 0.0;
-            lastSyncedBgTrackId_ = target.id + "|" + target.title;
-            playWorker_.post([this, target, gen]() { fetchCoverAndLyricsWorker(target, gen); }, true);
-            return;
-        }
-        bgConnected_ = bgClient_.isConnected();
     }
     playWorker_.post([this, target, gen]() { startPlaybackWorker(target, gen); }, true);
 }
@@ -881,7 +1075,9 @@ void FoliaAppController::seekAbsolute(double targetSec) {
     if (bgConnected_) {
         if (bgClient_.seekSeconds(clamped)) {
             bgSmoothPosSec_ = clamped;
-            bgPollTimer_ = 0.12f;
+            bgStatus_.positionSec = clamped;
+            bgSeekHoldTimer_ = 0.70f; // Hold target briefly so in-flight pre-seek poll never snaps progress back
+            bgPollTimer_ = 0.0f;
             return;
         }
         bgConnected_ = bgClient_.isConnected();

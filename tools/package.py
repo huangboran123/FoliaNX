@@ -6,7 +6,7 @@ from struct import unpack_from
 from zipfile import ZIP_DEFLATED, ZipFile
 
 NAME = "FoliaNX"
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 SYS_TID = "42000000000F011A"
 ROOT = Path(__file__).resolve().parent.parent
 

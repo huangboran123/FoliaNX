@@ -42,23 +42,68 @@ using nlohmann::json;
 constexpr const char* kVaultPath = "sdmc:/switch/FoliaNX/vault.fnx";
 constexpr const char* kVaultLocalKey = "FoliaNX-Switch-Local-Session-Key-v1";
 constexpr const char* kBgStatePath = "sdmc:/switch/FoliaNX/bg_state.json";
-constexpr std::size_t kMaxCoverRawBytes = 384 * 1024;
+constexpr const char* kSysDiagPath = "sdmc:/switch/FoliaNX/sys_diag.log";
+constexpr std::size_t kMaxCoverRawBytes = 192 * 1024;
+constexpr std::size_t kMaxBgQueueTracks = 200;
 
-json trackToJson(const Track& t) {
-    return json{
-        {"source", static_cast<int>(t.source)},
-        {"id", t.id},
-        {"title", t.title},
-        {"artist", t.artist},
-        {"album", t.album},
-        {"coverUrl", t.coverUrl},
-        {"localPath", t.localPath},
-        {"extraMid", t.extraMid},
-        {"mediaMid", t.mediaMid},
-        {"durationSec", t.durationSec},
-        {"playable", t.playable},
-        {"isVip", t.isVip},
-    };
+void logCtrlDiag(const char* tag, const char* msg) {
+    std::FILE* fp = std::fopen(kSysDiagPath, "ab");
+    if (!fp) return;
+    std::fseek(fp, 0, SEEK_END);
+    if (std::ftell(fp) > 32768) {
+        std::fclose(fp);
+        fp = std::fopen(kSysDiagPath, "wb");
+        if (!fp) return;
+    }
+    std::fprintf(fp, "[ctrl:%s] %s\n", tag ? tag : "?", msg ? msg : "unknown");
+    std::fclose(fp);
+}
+
+// Zero-DOM JSON string escaper so saveBgState() & exportQueueJson() never allocate a huge DOM tree
+void appendJsonString(std::string& out, const std::string& s) {
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+}
+
+void appendTrackJsonCompact(std::string& out, const Track& t) {
+    char numBuf[64];
+    out += "{\"source\":";
+    std::snprintf(numBuf, sizeof(numBuf), "%d", static_cast<int>(t.source));
+    out += numBuf;
+    out += ",\"id\":";         appendJsonString(out, t.id);
+    out += ",\"title\":";      appendJsonString(out, t.title);
+    out += ",\"artist\":";     appendJsonString(out, t.artist);
+    out += ",\"album\":";      appendJsonString(out, t.album);
+    out += ",\"coverUrl\":";   appendJsonString(out, t.coverUrl);
+    out += ",\"localPath\":";  appendJsonString(out, t.localPath);
+    out += ",\"extraMid\":";   appendJsonString(out, t.extraMid);
+    out += ",\"mediaMid\":";   appendJsonString(out, t.mediaMid);
+    out += ",\"durationSec\":";
+    std::snprintf(numBuf, sizeof(numBuf), "%.2f", std::isfinite(t.durationSec) ? t.durationSec : 0.0);
+    out += numBuf;
+    out += ",\"playable\":";   out += (t.playable ? "true" : "false");
+    out += ",\"isVip\":";      out += (t.isVip ? "true" : "false");
+    out.push_back('}');
 }
 
 Track trackFromJson(const json& j) {
@@ -320,20 +365,26 @@ void* BgServiceController::workerEntry(void* arg) {
     // Low priority (52) ensures cover downloads, API requests, SD saves & game volume IPC
     // NEVER preempt the real-time audio decode/output thread (prio 32).
     svcSetThreadPriority(CUR_THREAD_HANDLE, 52);
-    static_cast<BgServiceController*>(arg)->workerLoop();
+    try {
+        static_cast<BgServiceController*>(arg)->workerLoop();
+    } catch (const std::exception& e) {
+        logCtrlDiag("worker_top", e.what());
+    } catch (...) {
+        logCtrlDiag("worker_top", "unknown exception");
+    }
     return nullptr;
 }
 #endif
 
 void BgServiceController::workerLoop() {
-    auto lastGamePoll = std::chrono::steady_clock::now() - std::chrono::seconds(2);
+    auto lastGamePoll = std::chrono::steady_clock::now() - std::chrono::seconds(3);
 
     for (;;) {
         std::function<void()> task;
         bool doGameVolPoll = false;
         {
             std::unique_lock<std::mutex> lock(workerMutex_);
-            workerCv_.wait_for(lock, std::chrono::milliseconds(1500), [this]() {
+            workerCv_.wait_for(lock, std::chrono::milliseconds(2500), [this]() {
                 return stopping_.load(std::memory_order_acquire) ||
                        !workerQueue_.empty() ||
                        gameVolWake_.load(std::memory_order_acquire);
@@ -346,22 +397,31 @@ void BgServiceController::workerLoop() {
             }
             const auto now = std::chrono::steady_clock::now();
             if (gameVolWake_.exchange(false, std::memory_order_acq_rel) ||
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - lastGamePoll).count() >= 1500) {
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - lastGamePoll).count() >= 2500) {
                 lastGamePoll = now;
                 doGameVolPoll = true;
             }
         }
 
         if (doGameVolPoll && !stopping_.load(std::memory_order_acquire)) {
-            audio_.pollGameVolume(true);
-            if (stateSaveDirty_.exchange(false, std::memory_order_acq_rel)) {
-                saveBgState();
+            try {
+                audio_.pollGameVolume(true);
+                if (stateSaveDirty_.exchange(false, std::memory_order_acq_rel)) {
+                    saveBgState();
+                }
+            } catch (const std::exception& e) {
+                logCtrlDiag("poll_save", e.what());
+            } catch (...) {
+                logCtrlDiag("poll_save", "unknown exception");
             }
         }
         if (task) {
             try {
                 task();
+            } catch (const std::exception& e) {
+                logCtrlDiag("task", e.what());
             } catch (...) {
+                logCtrlDiag("task", "unknown exception");
             }
         }
     }
@@ -470,115 +530,206 @@ void BgServiceController::reloadVaultAsync() {
 }
 
 void BgServiceController::loadBgState() {
-    std::ifstream ifs(kBgStatePath);
-    if (!ifs) return;
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    auto j = json::parse(oss.str(), nullptr, false);
-    if (j.is_discarded() || !j.is_object()) return;
+    try {
+        std::FILE* fp = std::fopen(kBgStatePath, "rb");
+        if (!fp) return;
+        std::fseek(fp, 0, SEEK_END);
+        const long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        if (sz <= 0 || sz > 384 * 1024) {
+            std::fclose(fp);
+            return;
+        }
+        std::string raw(static_cast<std::size_t>(sz), '\0');
+        const std::size_t got = std::fread(raw.data(), 1, raw.size(), fp);
+        std::fclose(fp);
+        raw.resize(got);
 
-    const float mv = static_cast<float>(std::clamp(jsonDouble(j, "music_volume", 0.85), 0.0, 1.0));
-    const float gv = static_cast<float>(std::clamp(jsonDouble(j, "game_volume", 1.0), 0.0, 1.0));
-    audio_.setMusicVolume(mv);
-    audio_.setGameVolume(gv);
+        auto j = json::parse(raw, nullptr, false);
+        std::string().swap(raw); // Free raw buffer immediately before constructing Track objects
+        if (j.is_discarded() || !j.is_object()) return;
 
-    std::lock_guard<std::mutex> lock(stateMutex_);
-    loopMode_ = static_cast<BgLoopMode>(std::clamp(jsonInt(j, "loop_mode", 0), 0, 2));
+        const float mv = static_cast<float>(std::clamp(jsonDouble(j, "music_volume", 0.85), 0.0, 1.0));
+        const float gv = static_cast<float>(std::clamp(jsonDouble(j, "game_volume", 1.0), 0.0, 1.0));
+        audio_.setMusicVolume(mv);
+        audio_.setGameVolume(gv);
 
-    if (const json* qArr = jsonArr(j, "queue")) {
-        queue_.clear();
-        queue_.reserve(std::min<std::size_t>(qArr->size(), 256));
-        for (const auto& item : *qArr) {
-            if (queue_.size() >= 256) break;
-            Track t = trackFromJson(item);
-            if (!t.id.empty() || !t.localPath.empty()) {
-                queue_.push_back(std::move(t));
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        loopMode_ = static_cast<BgLoopMode>(std::clamp(jsonInt(j, "loop_mode", 0), 0, 2));
+
+        if (const json* qArr = jsonArr(j, "queue")) {
+            queue_.clear();
+            queue_.reserve(std::min<std::size_t>(qArr->size(), kMaxBgQueueTracks));
+            for (const auto& item : *qArr) {
+                if (queue_.size() >= kMaxBgQueueTracks) break;
+                Track t = trackFromJson(item);
+                if (!t.id.empty() || !t.localPath.empty()) {
+                    queue_.push_back(std::move(t));
+                }
             }
+            int savedIdx = jsonInt(j, "queue_index", 0);
+            if (!queue_.empty()) {
+                queueIndex_ = std::clamp(savedIdx, 0, static_cast<int>(queue_.size()) - 1);
+                statusMessage_ = "已恢复上次队列（按播放继续）";
+            }
+            ++queueRevision_;
         }
-        int savedIdx = jsonInt(j, "queue_index", 0);
-        if (!queue_.empty()) {
-            queueIndex_ = std::clamp(savedIdx, 0, static_cast<int>(queue_.size()) - 1);
-            statusMessage_ = "已恢复上次队列（按播放继续）";
-        }
-        ++queueRevision_;
+    } catch (const std::exception& e) {
+        logCtrlDiag("load_state", e.what());
+    } catch (...) {
+        logCtrlDiag("load_state", "unknown exception");
     }
 }
 
 void BgServiceController::saveBgState() {
-    json j;
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        j["music_volume"] = audio_.musicVolume();
-        j["game_volume"] = audio_.gameVolume();
-        j["loop_mode"] = static_cast<int>(loopMode_);
-        j["queue_index"] = queueIndex_;
-        json arr = json::array();
-        const std::size_t limit = std::min<std::size_t>(queue_.size(), 256);
-        for (std::size_t i = 0; i < limit; ++i) {
-            arr.push_back(trackToJson(queue_[i]));
-        }
-        j["queue"] = std::move(arr);
-    }
+    try {
+        std::error_code ec;
+        std::filesystem::create_directories("sdmc:/switch/FoliaNX", ec);
+        std::ofstream ofs(kBgStatePath, std::ios::binary | std::ios::trunc);
+        if (!ofs) return;
 
-    std::error_code ec;
-    std::filesystem::create_directories("sdmc:/switch/FoliaNX", ec);
-    std::ofstream ofs(kBgStatePath, std::ios::trunc);
-    if (ofs) {
-        ofs << j.dump();
+        // Stream JSON directly track-by-track (< 2 KiB peak RAM instead of ~1 MiB nlohmann DOM!)
+        float mv = audio_.musicVolume();
+        float gv = audio_.gameVolume();
+        int loopM = 0;
+        int qIdx = -1;
+        std::size_t qCount = 0;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            loopM = static_cast<int>(loopMode_);
+            qIdx = queueIndex_;
+            qCount = std::min<std::size_t>(queue_.size(), kMaxBgQueueTracks);
+        }
+
+        char hdr[160];
+        std::snprintf(hdr, sizeof(hdr),
+                      "{\"music_volume\":%.3f,\"game_volume\":%.3f,\"loop_mode\":%d,\"queue_index\":%d,\"queue\":[",
+                      mv, gv, loopM, qIdx);
+        ofs << hdr;
+
+        std::string itemBuf;
+        itemBuf.reserve(1024);
+        for (std::size_t i = 0; i < qCount; ++i) {
+            Track t;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                if (i >= queue_.size()) break;
+                t = queue_[i];
+            }
+            itemBuf.clear();
+            if (i > 0) itemBuf.push_back(',');
+            appendTrackJsonCompact(itemBuf, t);
+            ofs.write(itemBuf.data(), static_cast<std::streamsize>(itemBuf.size()));
+        }
+        ofs << "]}";
+    } catch (const std::exception& e) {
+        logCtrlDiag("save_state", e.what());
+    } catch (...) {
+        logCtrlDiag("save_state", "unknown exception");
     }
 }
 
-bool BgServiceController::setQueueFromJson(const std::string& jsonUtf8, std::uint32_t startIndex, bool autoPlay) {
-    auto j = json::parse(jsonUtf8, nullptr, false);
-    const json* arr = j.is_array() ? &j : jsonArr(j, "tracks");
-    if (!arr || arr->empty()) return false;
+bool BgServiceController::setQueueFromJson(
+    std::string jsonUtf8,
+    std::uint32_t startIndex,
+    bool autoPlay,
+    double startPositionSec,
+    std::uint32_t* outQueueRev) {
+    try {
+        auto j = json::parse(jsonUtf8, nullptr, false);
+        std::string().swap(jsonUtf8); // Immediately release raw IPC payload before building queue
+        const json* arr = j.is_array() ? &j : jsonArr(j, "tracks");
+        if (!arr || arr->empty()) return false;
 
-    std::vector<Track> parsed;
-    parsed.reserve(std::min<std::size_t>(arr->size(), 256));
-    for (const auto& item : *arr) {
-        if (parsed.size() >= 256) break;
-        Track t = trackFromJson(item);
-        if (!t.id.empty() || !t.localPath.empty()) {
-            parsed.push_back(std::move(t));
+        std::vector<Track> parsed;
+        parsed.reserve(std::min<std::size_t>(arr->size(), kMaxBgQueueTracks));
+        for (const auto& item : *arr) {
+            if (parsed.size() >= kMaxBgQueueTracks) break;
+            Track t = trackFromJson(item);
+            if (!t.id.empty() || !t.localPath.empty()) {
+                parsed.push_back(std::move(t));
+            }
         }
-    }
-    if (parsed.empty()) return false;
+        j = json(); // Immediately free parsed DOM tree
+        if (parsed.empty()) return false;
 
-    const int idx = std::clamp(static_cast<int>(startIndex), 0, static_cast<int>(parsed.size()) - 1);
-    Track target;
-    std::uint64_t gen = 0;
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        queue_ = std::move(parsed);
-        queueIndex_ = idx;
-        ++queueRevision_;
-        target = queue_[idx];
-        hasCoverArt_ = false;
-        coverRgba_.clear();
-        ++coverRevision_;
-        statusMessage_ = autoPlay ? ("正在加载: " + target.title) : "队列已同步";
-        gen = playGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    }
-
-    postWork([this, target, gen, autoPlay]() {
-        saveBgState();
-        if (autoPlay) {
-            resolveAndStartTrack(target, gen);
+        const int idx = std::clamp(static_cast<int>(startIndex), 0, static_cast<int>(parsed.size()) - 1);
+        const double clampedPos = std::max(0.0, startPositionSec);
+        Track target;
+        std::uint64_t gen = 0;
+        std::uint32_t newRev = 0;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            queue_ = std::move(parsed);
+            queueIndex_ = idx;
+            newRev = ++queueRevision_;
+            target = queue_[idx];
+            hasCoverArt_ = false;
+            coverRgba_.clear();
+            coverRgba_.shrink_to_fit();
+            ++coverRevision_;
+            statusMessage_ = autoPlay ? ("正在加载: " + target.title) : "队列已同步";
+            gen = playGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
         }
-    }, true);
-    return true;
+        if (outQueueRev) *outQueueRev = newRev;
+
+        if (!autoPlay) {
+            audio_.stop();
+        }
+
+        postWork([this, target, gen, autoPlay, clampedPos]() {
+            saveBgState();
+            if (autoPlay) {
+                resolveAndStartTrack(target, gen, clampedPos);
+            } else {
+                fetchCoverAndExtractColor(target, gen);
+            }
+        }, true);
+        return true;
+    } catch (const std::exception& e) {
+        logCtrlDiag("set_queue", e.what());
+        return false;
+    } catch (...) {
+        logCtrlDiag("set_queue", "unknown exception");
+        return false;
+    }
 }
 
 std::string BgServiceController::exportQueueJson() const {
-    json arr = json::array();
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        const std::size_t limit = std::min<std::size_t>(queue_.size(), 256);
-        for (std::size_t i = 0; i < limit; ++i) {
-            arr.push_back(trackToJson(queue_[i]));
+    try {
+        std::string out;
+        out.reserve(16 * 1024);
+        out.push_back('[');
+        std::size_t count = 0;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            count = std::min<std::size_t>(queue_.size(), kMaxBgQueueTracks);
         }
+        constexpr std::size_t kMaxExportBytes = 240 * 1024;
+        std::string itemBuf;
+        itemBuf.reserve(1024);
+        for (std::size_t i = 0; i < count; ++i) {
+            Track t;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                if (i >= queue_.size()) break;
+                t = queue_[i];
+            }
+            itemBuf.clear();
+            if (i > 0) itemBuf.push_back(',');
+            appendTrackJsonCompact(itemBuf, t);
+            if (out.size() + itemBuf.size() + 2 > kMaxExportBytes) break;
+            out += itemBuf;
+        }
+        out.push_back(']');
+        return out;
+    } catch (const std::exception& e) {
+        logCtrlDiag("export_queue", e.what());
+        return "[]";
+    } catch (...) {
+        logCtrlDiag("export_queue", "unknown exception");
+        return "[]";
     }
-    return arr.dump();
 }
 
 void BgServiceController::fetchCoverAndExtractColor(const Track& track, std::uint64_t gen) {
@@ -616,13 +767,13 @@ void BgServiceController::fetchCoverAndExtractColor(const Track& track, std::uin
         return;
     }
 
-    // Check decoded dimensions BEFORE allocating to stay strictly safe inside the 3.0 MiB sysmodule heap
+    // Strictly cap decoded cover pixel buffer (<= 360x360x3 = 388 KiB) to stay safe inside 3.0 MiB heap
     int imgW = 0, imgH = 0, imgComp = 0;
     if (!stbi_info_from_memory(rawImg.data(), static_cast<int>(rawImg.size()), &imgW, &imgH, &imgComp)) {
         return;
     }
-    if (imgW <= 0 || imgH <= 0 || imgW > 1024 || imgH > 1024 ||
-        static_cast<std::size_t>(imgW) * static_cast<std::size_t>(imgH) > 640u * 640u) {
+    if (imgW <= 0 || imgH <= 0 || imgW > 512 || imgH > 512 ||
+        static_cast<std::size_t>(imgW) * static_cast<std::size_t>(imgH) > 360u * 360u) {
         return;
     }
 
@@ -658,7 +809,7 @@ void BgServiceController::fetchCoverAndExtractColor(const Track& track, std::uin
     ++coverRevision_;
 }
 
-void BgServiceController::resolveAndStartTrack(const Track& track, std::uint64_t gen) {
+void BgServiceController::resolveAndStartTrack(const Track& track, std::uint64_t gen, double startPosSec) {
     if (playGen_.load(std::memory_order_acquire) != gen || stopping_.load(std::memory_order_acquire)) {
         return;
     }
@@ -709,7 +860,7 @@ void BgServiceController::resolveAndStartTrack(const Track& track, std::uint64_t
         statusMessage_ = std::string(sourceDisplayName(track.source)) + " · " + audioQualityLabel(stream.actualQuality);
     }
 
-    audio_.playStream(stream, track.durationSec);
+    audio_.playStream(stream, track.durationSec, startPosSec);
 
     // Fetch small album art thumbnail + extract cover theme colors for the Tesla overlay
     fetchCoverAndExtractColor(track, gen);

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(FoliaNXSwitch LANGUAGES C CXX)
 
-set(FOLIANX_VERSION "0.1.0")
+set(FOLIANX_VERSION "0.1.1")
 set(FOLIANX_BOREALIS_DIR "" CACHE PATH "Pinned xfangfang/borealis checkout")
 set(MEDIA_PORTLIBS "$ENV{DEVKITPRO}/portlibs/switch" CACHE PATH "Switch FFmpeg/mbedTLS/FreeType/Mesa portlibs")
 set(GLFW_PORTLIBS "$ENV{DEVKITPRO}/portlibs/switch" CACHE PATH "Switch glfw3 portlibs")

@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <string>
 
@@ -59,6 +61,19 @@ void __appExit(void) {
 } // extern "C"
 
 namespace {
+
+void logMainDiag(const char* tag, const char* msg) {
+    std::FILE* fp = std::fopen("sdmc:/switch/FoliaNX/sys_diag.log", "ab");
+    if (!fp) return;
+    std::fseek(fp, 0, SEEK_END);
+    if (std::ftell(fp) > 32768) {
+        std::fclose(fp);
+        fp = std::fopen("sdmc:/switch/FoliaNX/sys_diag.log", "wb");
+        if (!fp) return;
+    }
+    std::fprintf(fp, "[ipc:%s] %s\n", tag ? tag : "?", msg ? msg : "unknown");
+    std::fclose(fp);
+}
 
 void writeCmifResponse(void* tls, Result rc, const void* payload = nullptr, std::size_t payloadSize = 0) {
     const u32 dataWords = static_cast<u32>((16 + sizeof(CmifOutHeader) + payloadSize + 3) / 4);
@@ -170,9 +185,11 @@ bool dispatchIpcRequest(folia::sys::BgServiceController& ctrl, std::atomic<bool>
             }
             const std::uint32_t startIdx = readU32(0);
             const bool autoPlay = (readU32(4) != 0);
+            const double startPosSec = readDouble(8);
             std::string jsonStr(static_cast<const char*>(src), srcSize);
-            const bool ok = ctrl.setQueueFromJson(jsonStr, startIdx, autoPlay);
-            writeCmifResponse(tls, ok ? 0 : MAKERESULT(Module_Libnx, LibnxError_BadInput));
+            std::uint32_t outRev = 0;
+            const bool ok = ctrl.setQueueFromJson(std::move(jsonStr), startIdx, autoPlay, startPosSec, &outRev);
+            writeCmifResponse(tls, ok ? 0 : MAKERESULT(Module_Libnx, LibnxError_BadInput), &outRev, sizeof(outRev));
             return true;
         }
         case folia::BgCmdId::PlayPause:
@@ -297,8 +314,15 @@ int main(int /*argc*/, char* /*argv*/[]) {
 #if defined(__SWITCH__)
     constexpr int kMaxSessions = 4;
     Handle portHandle = INVALID_HANDLE;
-    Result rc = smRegisterService(&portHandle, smEncodeName(folia::kBgServiceName), false, kMaxSessions);
+    Result rc = 0;
+    // Brief retry handles rapid off/on toggling in ovl-sysmodules while SM finishes port teardown
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        rc = smRegisterService(&portHandle, smEncodeName(folia::kBgServiceName), false, kMaxSessions);
+        if (R_SUCCEEDED(rc)) break;
+        svcSleepThread(150000000ULL);
+    }
     if (R_FAILED(rc)) {
+        logMainDiag("register", "smRegisterService failed");
         return 1;
     }
 
@@ -330,12 +354,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
         s32 idx = -1;
         rc = svcReplyAndReceive(&idx, handles, 1 + sessionCount, replyTarget, UINT64_MAX);
         if (R_FAILED(rc)) {
-            if (replyTarget != INVALID_HANDLE) {
-                removeSession(replyTarget);
-                replyTarget = INVALID_HANDLE;
-            } else if (idx >= 1 && idx <= sessionCount) {
+            // Check idx >= 1 FIRST so a closed peer never drops an unrelated healthy replyTarget!
+            if (idx >= 1 && idx <= sessionCount) {
                 removeSession(handles[idx]);
+            } else if (replyTarget != INVALID_HANDLE) {
+                removeSession(replyTarget);
             }
+            replyTarget = INVALID_HANDLE;
             continue;
         }
         replyTarget = INVALID_HANDLE;
@@ -351,7 +376,19 @@ int main(int /*argc*/, char* /*argv*/[]) {
             }
         } else if (idx >= 1 && idx <= sessionCount) {
             Handle sess = handles[idx];
-            if (dispatchIpcRequest(*controller, quitRequested)) {
+            bool keepOpen = false;
+            try {
+                keepOpen = dispatchIpcRequest(*controller, quitRequested);
+            } catch (const std::exception& e) {
+                logMainDiag("dispatch", e.what());
+                writeCmifResponse(armGetTls(), MAKERESULT(Module_Libnx, LibnxError_OutOfMemory));
+                keepOpen = true;
+            } catch (...) {
+                logMainDiag("dispatch", "unknown exception");
+                writeCmifResponse(armGetTls(), MAKERESULT(Module_Libnx, LibnxError_OutOfMemory));
+                keepOpen = true;
+            }
+            if (keepOpen) {
                 replyTarget = sess;
             } else {
                 removeSession(sess);
