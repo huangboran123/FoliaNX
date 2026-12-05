@@ -14,7 +14,7 @@ namespace folia {
 
 constexpr const char* kBgServiceName = "folia:bg";
 constexpr std::uint64_t kBgTitleId = 0x42000000000F011AULL;
-constexpr std::uint32_t kBgIpcVersion = 3;
+constexpr std::uint32_t kBgIpcVersion = 4;
 
 // Compact 48x48 RGBA8888 album cover thumbnail transferred to FoliaNX.ovl on track change (9,216 bytes)
 constexpr std::uint32_t kBgCoverDim = 48;
@@ -49,6 +49,35 @@ inline const char* bgLyricPositionLabel(BgLyricPosition pos) {
     }
 }
 
+enum class BgNetState : std::uint8_t {
+    Idle = 0,
+    ResolvingUrl = 1,
+    Connecting = 2,
+    Buffering = 3,
+    Streaming = 4,
+    Reconnecting = 5,
+    RefreshingUrl = 6,
+    CachedLocal = 7,
+    LocalFile = 8,
+    NetError = 9,
+};
+
+inline const char* bgNetStateLabel(BgNetState st) {
+    switch (st) {
+        case BgNetState::ResolvingUrl:  return "解析音源中";
+        case BgNetState::Connecting:    return "连接服务器";
+        case BgNetState::Buffering:     return "网络缓冲中";
+        case BgNetState::Streaming:     return "在线流畅";
+        case BgNetState::Reconnecting:  return "断线重连中";
+        case BgNetState::RefreshingUrl: return "刷新音源链接";
+        case BgNetState::CachedLocal:   return "缓存直播";
+        case BgNetState::LocalFile:     return "本地直读";
+        case BgNetState::NetError:      return "网络异常";
+        case BgNetState::Idle:
+        default:                        return "空闲";
+    }
+}
+
 enum class BgCmdId : std::uint32_t {
     GetApiVersion          = 0,
     GetStatus              = 1,
@@ -71,6 +100,8 @@ enum class BgCmdId : std::uint32_t {
     GetQueueJson           = 18,
     QuitService            = 19,
     GetCoverArt            = 20,
+    SetCacheLimitMb        = 21,
+    ClearAudioCache        = 22,
 };
 
 // Fixed-size POD status payload shared across folia-sys, FoliaNX.ovl, and FoliaNX.nro.
@@ -92,9 +123,14 @@ struct BgStatus {
     std::uint8_t accentSubR = 0;         // Secondary cover highlight RGB (0..255) for rings/glows
     std::uint8_t accentSubG = 0;
     std::uint8_t accentSubB = 0;
-    std::uint8_t reserved0 = 0;
-    std::uint8_t reserved1 = 0;
-    std::uint8_t reserved2 = 0;
+    std::uint8_t netState = 0;           // BgNetState
+    std::uint8_t bufferPercent = 0;      // 0..100 live prefetch fill %
+    std::uint8_t retryCount = 0;         // Active reconnect/recovery attempt count
+
+    std::uint16_t netSpeedKBps = 0;      // Live rolling download throughput (KB/s)
+    std::uint16_t cacheLimitMb = 512;    // Configured disk cache cap in MiB (0 = off)
+    std::uint16_t cacheUsedMb = 0;       // Current disk cache used in MiB
+    std::uint16_t cacheTrackCount = 0;   // Number of complete cached tracks
 
     std::int32_t queueIndex = -1;
     std::int32_t queueCount = 0;
@@ -303,6 +339,7 @@ public:
     bool prevTrack() { return sendNoArg(BgCmdId::PrevTrack); }
     bool reloadVault() { return sendNoArg(BgCmdId::ReloadVault); }
     bool loadLocalLibraryAndPlay() { return sendNoArg(BgCmdId::LoadLocalLibraryAndPlay); }
+    bool clearAudioCache() { return sendNoArg(BgCmdId::ClearAudioCache); }
 
     bool setPaused(bool paused) { return sendU32(BgCmdId::SetPaused, paused ? 1u : 0u); }
     bool playIndex(std::uint32_t idx) { return sendU32(BgCmdId::PlayIndex, idx); }
@@ -310,6 +347,7 @@ public:
     bool setLyricPosition(BgLyricPosition p) { return sendU32(BgCmdId::SetLyricPosition, static_cast<std::uint32_t>(p)); }
     bool setAudioQuality(std::uint32_t q) { return sendU32(BgCmdId::SetAudioQuality, q); }
     bool setLyricOffsetMs(std::int32_t ms) { return sendU32(BgCmdId::SetLyricOffsetMs, static_cast<std::uint32_t>(ms)); }
+    bool setCacheLimitMb(std::uint32_t mb) { return sendU32(BgCmdId::SetCacheLimitMb, mb); }
 
     bool seekSeconds(double sec) {
 #if defined(__SWITCH__)

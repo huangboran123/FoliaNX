@@ -640,18 +640,44 @@ const char* loopModeLabel(std::uint8_t mode) {
     }
 }
 
+std::uint32_t stepCacheLimitMb(std::uint32_t currentMb, int dir) {
+    static constexpr std::uint32_t kTiers[] = {0, 256, 512, 1024, 2048, 4096};
+    constexpr int kCount = static_cast<int>(sizeof(kTiers) / sizeof(kTiers[0]));
+    int idx = 2; // Default 512 MB
+    for (int i = 0; i < kCount; ++i) {
+        if (kTiers[i] == currentMb) {
+            idx = i;
+            break;
+        }
+    }
+    idx = (idx + dir + kCount) % kCount;
+    return kTiers[idx];
+}
+
+std::string formatCacheLimitSummary(std::uint32_t limitMb, std::uint32_t usedMb) {
+    if (limitMb == 0) return "已关闭";
+    char buf[48];
+    if (limitMb >= 1024 && (limitMb % 1024) == 0) {
+        std::snprintf(buf, sizeof(buf), "%uGB (已用 %uM)", limitMb / 1024, usedMb);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%uMB (已用 %uM)", limitMb, usedMb);
+    }
+    return buf;
+}
+
 // ============================================================================
 // Main FoliaNX Tesla / Ultrahand Control Panel (448 x 720, standard stable layer)
 // ============================================================================
 class FoliaMainGui final : public tsl::Gui {
 public:
     enum FocusRow : int {
-        RowDeck = 0,      // Progress bar + Prev / Play / Next deck
-        RowMusicVol = 1,  // Music volume slider (0..100%)
-        RowGameVol = 2,   // Game volume slider (0..100%)
-        RowLoopMode = 3,  // Loop mode: All / One / Shuffle
-        RowLoadLocal = 4, // Quick-load sdmc:/music
-        RowCount = 5,
+        RowDeck = 0,       // Progress bar + Prev / Play / Next deck
+        RowMusicVol = 1,   // Music volume slider (0..100%)
+        RowGameVol = 2,    // Game volume slider (0..100%)
+        RowLoopMode = 3,   // Loop mode: All / One / Shuffle
+        RowCacheLimit = 4, // Audio disk cache cap (Off / 256M / 512M / 1G / 2G / 4G)
+        RowLoadLocal = 5,  // Quick-load sdmc:/music
+        RowCount = 6,
     };
 
     tsl::elm::Element* createUI() override {
@@ -721,26 +747,67 @@ public:
                 return;
             }
 
-            // Song title & metadata line
+            // Song title & live network/cache metadata line
             const std::string title = st.title[0] ? truncateUtf8(st.title, 18) : "尚未播放曲目";
             r->drawString(title.c_str(), false, 22, 104, 23.0f, white);
 
-            const char* stateLabel = "空闲";
             const auto pst = static_cast<folia::BgPlayState>(st.playState);
-            if (pst == folia::BgPlayState::Playing) stateLabel = "正在播放";
-            else if (pst == folia::BgPlayState::Paused) stateLabel = "已暂停";
-            else if (pst == folia::BgPlayState::Loading) stateLabel = "缓冲中...";
-            else if (pst == folia::BgPlayState::Error) stateLabel = "播放异常";
+            const auto nst = static_cast<folia::BgNetState>(st.netState);
+            std::string stateLabel = "空闲";
+            Color metaCol = subText;
+            if (nst == folia::BgNetState::NetError || pst == folia::BgPlayState::Error) {
+                stateLabel = "网络异常 · 按A重试";
+                metaCol = Color{0xF, 0x5, 0x5, 0xF};
+            } else if (nst == folia::BgNetState::RefreshingUrl) {
+                stateLabel = "刷新直链中...";
+                metaCol = Color{0xF, 0xA, 0x4, 0xF};
+            } else if (nst == folia::BgNetState::Reconnecting) {
+                char rb[32];
+                if (st.retryCount > 0) std::snprintf(rb, sizeof(rb), "重连中(%u/3)", st.retryCount);
+                else std::snprintf(rb, sizeof(rb), "重连中...");
+                stateLabel = rb;
+                metaCol = Color{0xF, 0xA, 0x4, 0xF};
+            } else if (nst == folia::BgNetState::ResolvingUrl) {
+                stateLabel = "解析直链中...";
+                metaCol = Color{0xF, 0xC, 0x5, 0xF};
+            } else if (nst == folia::BgNetState::Connecting) {
+                stateLabel = "连接中...";
+                metaCol = Color{0xF, 0xC, 0x5, 0xF};
+            } else if (nst == folia::BgNetState::Buffering ||
+                       (nst == folia::BgNetState::Streaming && st.netSpeedKBps > 0 && st.bufferPercent < 95)) {
+                char bb[48];
+                if (st.netSpeedKBps > 0) {
+                    std::snprintf(bb, sizeof(bb), "缓冲 %u%% · %uKB/s", st.bufferPercent, st.netSpeedKBps);
+                } else if (st.bufferPercent > 0) {
+                    std::snprintf(bb, sizeof(bb), "缓冲 %u%%", st.bufferPercent);
+                } else {
+                    std::snprintf(bb, sizeof(bb), "缓冲中...");
+                }
+                stateLabel = bb;
+                metaCol = Color{0xF, 0xD, 0x6, 0xF};
+            } else if (pst == folia::BgPlayState::Playing) {
+                if (nst == folia::BgNetState::CachedLocal) {
+                    stateLabel = "缓存直播";
+                    metaCol = Color{0x5, 0xE, 0x9, 0xF};
+                } else {
+                    stateLabel = "正在播放";
+                }
+            } else if (pst == folia::BgPlayState::Paused) {
+                stateLabel = "已暂停";
+            } else if (pst == folia::BgPlayState::Loading) {
+                stateLabel = "缓冲中...";
+                metaCol = Color{0xF, 0xD, 0x6, 0xF};
+            }
 
             char metaBuf[160];
             if (st.queueCount > 0 && st.queueIndex >= 0) {
                 std::snprintf(metaBuf, sizeof(metaBuf), "%s · %d/%d · %s",
-                              st.artist[0] ? truncateUtf8(st.artist, 10).c_str() : "未知歌手",
-                              st.queueIndex + 1, st.queueCount, stateLabel);
+                              st.artist[0] ? truncateUtf8(st.artist, 8).c_str() : "未知歌手",
+                              st.queueIndex + 1, st.queueCount, stateLabel.c_str());
             } else {
-                std::snprintf(metaBuf, sizeof(metaBuf), "%s", st.statusMessage[0] ? st.statusMessage : stateLabel);
+                std::snprintf(metaBuf, sizeof(metaBuf), "%s", st.statusMessage[0] ? st.statusMessage : stateLabel.c_str());
             }
-            r->drawString(truncateUtf8(metaBuf, 28).c_str(), false, 22, 130, 15.0f, subText);
+            r->drawString(truncateUtf8(metaBuf, 28).c_str(), false, 22, 130, 15.0f, metaCol);
 
             // 2. Anti-Aliased Rounded Transport Control Deck (seamless rounded border!)
             const s32 deckX = 20, deckY = 152, deckW = 408, deckH = 178;
@@ -825,16 +892,16 @@ public:
             r->drawString(deckHint, false, deckX + 74, deckY + deckH - 10, 12.5f, dimText);
 
             // 3. Volume Mixing Section (音乐音量 follows dynamic cover color; 游戏音量 uses Switch teal)
-            const s32 secY = 358;
+            const s32 secY = 352;
             drawPillTrackAA(r, 22, secY - 14, 4, 18, accF, 1.0f);
             r->drawString("音量混合", false, 34, secY + 2, 16.0f, subText);
 
             auto drawVolumeRow = [&](s32 ry, const char* label, float val, bool focused, bool available, const RgbF& barF, Color txtCol) {
                 if (focused) {
-                    drawRoundedCardAA(r, 20, ry, 408, 68, 10.0f, focusBgF, 0.90f, 2.0f, hiF, 0.92f);
+                    drawRoundedCardAA(r, 20, ry, 408, 62, 10.0f, focusBgF, 0.90f, 2.0f, hiF, 0.92f);
                 }
-                drawSpeakerIconAA(r, 31.0f, static_cast<float>(ry + 35), focused ? whiteF : subIconF, val > 0.01f);
-                r->drawString(label, false, 64, ry + 27, 17.0f, white);
+                drawSpeakerIconAA(r, 31.0f, static_cast<float>(ry + 32), focused ? whiteF : subIconF, val > 0.01f);
+                r->drawString(label, false, 64, ry + 25, 17.0f, white);
 
                 char pct[32];
                 if (!available) {
@@ -844,9 +911,9 @@ public:
                 }
                 const auto [pw, ph] = r->drawString(pct, false, 0, 0, 16.0f, tsl::style::color::ColorTransparent);
                 (void)ph;
-                r->drawString(pct, false, 412 - static_cast<s32>(pw), ry + 27, 16.0f, available ? txtCol : dimText);
+                r->drawString(pct, false, 412 - static_cast<s32>(pw), ry + 25, 16.0f, available ? txtCol : dimText);
 
-                const s32 sx = 64, sy = ry + 47, sw = 348;
+                const s32 sx = 64, sy = ry + 43, sw = 348;
                 const s32 fw = static_cast<s32>(std::clamp(val, 0.0f, 1.0f) * sw);
                 drawPillTrackAA(r, sx, sy, sw, 6, {0.22f, 0.23f, 0.28f}, 0.95f);
                 if (fw > 0) drawPillTrackAA(r, sx, sy, std::max<s32>(fw, 6), 6, barF, 1.0f);
@@ -859,23 +926,25 @@ public:
                     barF, hiF);
             };
 
-            drawVolumeRow(374, "音乐音量", st.musicVolume, focusRow_ == RowMusicVol, true, accF, dynAccent);
-            drawVolumeRow(452, "游戏音量", st.gameVolume, focusRow_ == RowGameVol,
+            drawVolumeRow(366, "音乐音量", st.musicVolume, focusRow_ == RowMusicVol, true, accF, dynAccent);
+            drawVolumeRow(436, "游戏音量", st.gameVolume, focusRow_ == RowGameVol,
                           st.gameAudioAvailable != 0 || st.gameVolume >= 0.0f, tealF, teal);
 
-            // 4. Loop Mode & Local Quick-Load rows
+            // 4. Loop Mode, Audio Cache Cap & Local Quick-Load rows
             auto drawSimpleRow = [&](s32 ry, const char* leftTxt, const char* rightTxt, bool focused) {
                 if (focused) {
-                    drawRoundedCardAA(r, 20, ry, 408, 46, 10.0f, focusBgF, 0.90f, 2.0f, hiF, 0.92f);
+                    drawRoundedCardAA(r, 20, ry, 408, 44, 10.0f, focusBgF, 0.90f, 2.0f, hiF, 0.92f);
                 }
-                r->drawString(leftTxt, false, 32, ry + 30, 17.0f, white);
-                const auto [rw, rh] = r->drawString(rightTxt, false, 0, 0, 16.0f, tsl::style::color::ColorTransparent);
+                r->drawString(leftTxt, false, 32, ry + 29, 17.0f, white);
+                const auto [rw, rh] = r->drawString(rightTxt, false, 0, 0, 15.5f, tsl::style::color::ColorTransparent);
                 (void)rh;
-                r->drawString(rightTxt, false, 412 - static_cast<s32>(rw), ry + 30, 16.0f, dynHighlight);
+                r->drawString(rightTxt, false, 412 - static_cast<s32>(rw), ry + 29, 15.5f, dynHighlight);
             };
 
-            drawSimpleRow(538, "播放模式", loopModeLabel(st.loopMode), focusRow_ == RowLoopMode);
-            drawSimpleRow(592, "载入本地曲库", "sdmc:/music", focusRow_ == RowLoadLocal);
+            const std::string cacheText = formatCacheLimitSummary(st.cacheLimitMb, st.cacheUsedMb);
+            drawSimpleRow(508, "播放模式", loopModeLabel(st.loopMode), focusRow_ == RowLoopMode);
+            drawSimpleRow(557, "音频缓存上限", cacheText.c_str(), focusRow_ == RowCacheLimit);
+            drawSimpleRow(606, "载入本地曲库", "sdmc:/music", focusRow_ == RowLoadLocal);
 
             // Footer
             r->drawRect(18, 656, 412, 1, Color{0x3, 0x3, 0x4, 0xF});
@@ -919,7 +988,7 @@ public:
                 wasTouching_ = true;
                 return true;
             }
-            if (ty >= 374 && ty <= 442 && tx >= 56 && tx <= 420) {
+            if (ty >= 366 && ty <= 428 && tx >= 56 && tx <= 420) {
                 focusRow_ = RowMusicVol;
                 const float v = std::clamp(static_cast<float>(tx - 64) / 348.0f, 0.0f, 1.0f);
                 g_ovl.status.musicVolume = v;
@@ -927,7 +996,7 @@ public:
                 wasTouching_ = true;
                 return true;
             }
-            if (ty >= 452 && ty <= 520 && tx >= 56 && tx <= 420) {
+            if (ty >= 436 && ty <= 498 && tx >= 56 && tx <= 420) {
                 focusRow_ = RowGameVol;
                 const float v = std::clamp(static_cast<float>(tx - 64) / 348.0f, 0.0f, 1.0f);
                 g_ovl.status.gameVolume = v;
@@ -935,7 +1004,7 @@ public:
                 wasTouching_ = true;
                 return true;
             }
-            if (ty >= 538 && ty <= 584) {
+            if (ty >= 508 && ty <= 552) {
                 focusRow_ = RowLoopMode;
                 const int nextMode = (static_cast<int>(g_ovl.status.loopMode) + 1) % 3;
                 g_ovl.status.loopMode = static_cast<std::uint8_t>(nextMode);
@@ -943,7 +1012,15 @@ public:
                 wasTouching_ = true;
                 return true;
             }
-            if (ty >= 592 && ty <= 638) {
+            if (ty >= 557 && ty <= 601) {
+                focusRow_ = RowCacheLimit;
+                const std::uint32_t nextCap = stepCacheLimitMb(g_ovl.status.cacheLimitMb, 1);
+                g_ovl.status.cacheLimitMb = nextCap;
+                g_ovl.ipc.setCacheLimitMb(nextCap);
+                wasTouching_ = true;
+                return true;
+            }
+            if (ty >= 606 && ty <= 650) {
                 focusRow_ = RowLoadLocal;
                 g_ovl.ipc.loadLocalLibraryAndPlay();
                 g_ovl.lastPoll = {};
@@ -999,6 +1076,10 @@ public:
                 const int nextMode = (static_cast<int>(g_ovl.status.loopMode) + dir + 3) % 3;
                 g_ovl.status.loopMode = static_cast<std::uint8_t>(nextMode);
                 g_ovl.ipc.setLoopMode(static_cast<folia::BgLoopMode>(nextMode));
+            } else if (focusRow_ == RowCacheLimit) {
+                const std::uint32_t nextCap = stepCacheLimitMb(g_ovl.status.cacheLimitMb, dir);
+                g_ovl.status.cacheLimitMb = nextCap;
+                g_ovl.ipc.setCacheLimitMb(nextCap);
             }
             return true;
         }
@@ -1025,6 +1106,10 @@ public:
                 const int nextMode = (static_cast<int>(g_ovl.status.loopMode) + 1) % 3;
                 g_ovl.status.loopMode = static_cast<std::uint8_t>(nextMode);
                 g_ovl.ipc.setLoopMode(static_cast<folia::BgLoopMode>(nextMode));
+            } else if (focusRow_ == RowCacheLimit) {
+                const std::uint32_t nextCap = stepCacheLimitMb(g_ovl.status.cacheLimitMb, 1);
+                g_ovl.status.cacheLimitMb = nextCap;
+                g_ovl.ipc.setCacheLimitMb(nextCap);
             } else if (focusRow_ == RowLoadLocal) {
                 g_ovl.ipc.loadLocalLibraryAndPlay();
                 g_ovl.lastPoll = {};

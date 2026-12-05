@@ -37,6 +37,17 @@ constexpr int kMaxThumbDim = 256;
 constexpr std::size_t kBgQueueWindowMax = 200;
 constexpr std::size_t kBgQueueJsonCap   = 460 * 1024;
 
+bool isSameTrack(const Track& a, const Track& b) {
+    if (a.source != b.source) return false;
+    if (a.source == SourceId::Local && !a.localPath.empty() && !b.localPath.empty()) {
+        return a.localPath == b.localPath;
+    }
+    if (!a.id.empty() && !b.id.empty()) {
+        return a.id == b.id;
+    }
+    return !a.title.empty() && a.title == b.title && a.artist == b.artist;
+}
+
 struct BgQueueSlice {
     std::vector<Track> tracks;
     std::string json;
@@ -387,6 +398,10 @@ bool FoliaAppController::initialize() {
             nextTrack();
         }
     });
+    audio_.setOnStreamNeedRecover([this](double resumePosSec, bool urlExpired) {
+        if (bgConnected_) return;
+        recoverForegroundTrackAt(resumePosSec, urlExpired, false);
+    });
     audio_.init();
 
     // Non-blocking probe for Atmosphère folia-sys background daemon.
@@ -397,10 +412,15 @@ bool FoliaAppController::initialize() {
         if (bgClient_.getStatus(bgStatus_)) {
             bgSmoothPosSec_ = bgStatus_.positionSec;
             loopMode_ = static_cast<LoopMode>(std::clamp<int>(bgStatus_.loopMode, 0, 2));
+            if (bgStatus_.version >= 4) {
+                cacheLimitMb_ = bgStatus_.cacheLimitMb;
+            }
             importBgQueueSnapshot();
         }
         bgClient_.setAudioQuality(static_cast<std::uint32_t>(preferredQuality_));
         bgClient_.setLyricOffsetMs(lyricOffsetMs_);
+    } else {
+        ioWorker_.post([this]() { ensureLocalCacheInitialized(); });
     }
 
     // Scan local SD & load active home cards (queued after vault cookie restore on FIFO ioWorker_)
@@ -650,6 +670,9 @@ void FoliaAppController::pollBgServiceOnUi(float dtSec) {
         }
     }
     loopMode_ = static_cast<LoopMode>(std::clamp<int>(st.loopMode, 0, 2));
+    if (st.version >= 4) {
+        cacheLimitMb_ = st.cacheLimitMb;
+    }
 
     const std::string trackKey = std::string(st.trackId) + "|" + std::string(st.title);
     if (st.queueRevision != lastSyncedBgRev_ || (st.queueCount > 0 && trackKey != lastSyncedBgTrackId_)) {
@@ -686,6 +709,100 @@ bool FoliaAppController::isPlaybackPaused() const {
         return s != BgPlayState::Playing;
     }
     return audio_.isPaused();
+}
+
+BgNetState FoliaAppController::playbackNetState() const {
+    if (bgConnected_) {
+        return static_cast<BgNetState>(bgStatus_.netState);
+    }
+    return audio_.netState();
+}
+
+std::uint8_t FoliaAppController::playbackBufferPercent() const {
+    if (bgConnected_) {
+        return bgStatus_.bufferPercent;
+    }
+    return audio_.bufferPercent();
+}
+
+std::uint8_t FoliaAppController::playbackRetryCount() const {
+    if (bgConnected_) {
+        return bgStatus_.retryCount;
+    }
+    return audio_.retryCount();
+}
+
+std::uint16_t FoliaAppController::playbackNetSpeedKBps() const {
+    if (bgConnected_) {
+        return bgStatus_.netSpeedKBps;
+    }
+    return audio_.netSpeedKBps();
+}
+
+void FoliaAppController::ensureLocalCacheInitialized() {
+    if (localCacheInited_.exchange(true, std::memory_order_acq_rel)) return;
+    localCache_.init("sdmc:/switch/FoliaNX/cache");
+    localCache_.setLimitMb(cacheLimitMb_);
+}
+
+std::uint32_t FoliaAppController::cacheLimitMb() const {
+    if (bgConnected_ && bgStatus_.version >= 4) {
+        return bgStatus_.cacheLimitMb;
+    }
+    return cacheLimitMb_;
+}
+
+std::uint32_t FoliaAppController::cacheUsedMb() const {
+    if (bgConnected_ && bgStatus_.version >= 4) {
+        return bgStatus_.cacheUsedMb;
+    }
+    if (!localCacheInited_.load(std::memory_order_acquire)) return 0;
+    const AudioCacheStats st = localCache_.stats();
+    std::uint32_t mb = static_cast<std::uint32_t>((st.usedBytes + (512u * 1024u)) / (1024u * 1024u));
+    if (mb == 0 && st.usedBytes > 0) mb = 1;
+    return mb;
+}
+
+std::uint32_t FoliaAppController::cacheTrackCount() const {
+    if (bgConnected_ && bgStatus_.version >= 4) {
+        return bgStatus_.cacheTrackCount;
+    }
+    if (!localCacheInited_.load(std::memory_order_acquire)) return 0;
+    return localCache_.stats().trackCount;
+}
+
+void FoliaAppController::cycleCacheLimitMb() {
+    const std::uint32_t next = AudioCacheManager::nextLimitTierMb(cacheLimitMb(), 1);
+    cacheLimitMb_ = next;
+    if (bgConnected_) {
+        bgStatus_.cacheLimitMb = next;
+        bgClient_.setCacheLimitMb(next);
+    } else {
+        ioWorker_.post([this, next]() {
+            ensureLocalCacheInitialized();
+            localCache_.setLimitMb(next);
+        });
+    }
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        statusBanner_ = "音频缓存上限已设为: " + AudioCacheManager::formatLimitLabel(next);
+    }
+    saveVault();
+}
+
+void FoliaAppController::clearAudioCache() {
+    if (bgConnected_) {
+        bgClient_.clearAudioCache();
+        bgStatus_.cacheUsedMb = 0;
+        bgStatus_.cacheTrackCount = 0;
+    } else {
+        ioWorker_.post([this]() {
+            ensureLocalCacheInitialized();
+            localCache_.clearAll();
+        });
+    }
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    statusBanner_ = "已清空本地音频缓存";
 }
 
 AudioBands FoliaAppController::playbackBands() const {
@@ -800,6 +917,9 @@ bool FoliaAppController::reconnectBgSysmodule() {
         bgSmoothPosSec_ = st.positionSec;
         bgSeekHoldTimer_ = 0.0f;
         loopMode_ = static_cast<LoopMode>(std::clamp<int>(st.loopMode, 0, 2));
+    if (st.version >= 4) {
+        cacheLimitMb_ = st.cacheLimitMb;
+    }
         importBgQueueSnapshot();
         return true;
     }
@@ -821,6 +941,9 @@ bool FoliaAppController::reconnectBgSysmodule() {
             bgSmoothPosSec_ = st.positionSec;
             bgSeekHoldTimer_ = 0.0f;
             loopMode_ = static_cast<LoopMode>(std::clamp<int>(st.loopMode, 0, 2));
+    if (st.version >= 4) {
+        cacheLimitMb_ = st.cacheLimitMb;
+    }
             importBgQueueSnapshot();
         }
     } else if (fgHasTrack) {
@@ -945,6 +1068,28 @@ void FoliaAppController::playQueue(const std::vector<Track>& tracks, int startIn
     if (tracks.empty()) return;
     int idx = std::clamp(startIndex, 0, static_cast<int>(tracks.size()) - 1);
 
+    // Do NOT interrupt or restart from 00:00 if the user clicked the exact track already playing/loading/paused!
+    const Track& clicked = tracks[static_cast<std::size_t>(idx)];
+    const auto cur = currentTrack();
+    if (cur && isSameTrack(*cur, clicked)) {
+        const bool hasNetErr = (playbackNetState() == BgNetState::NetError);
+        const bool isActivePlaying = isPlaybackPlaying();
+        const bool isActiveLoading = bgConnected_
+            ? (static_cast<BgPlayState>(bgStatus_.playState) == BgPlayState::Loading)
+            : (audio_.state() == PlaybackState::Loading);
+        const bool isActivePaused = bgConnected_
+            ? (static_cast<BgPlayState>(bgStatus_.playState) == BgPlayState::Paused)
+            : (audio_.state() == PlaybackState::Paused);
+
+        if ((isActivePlaying || isActiveLoading) && !hasNetErr) {
+            return;
+        }
+        if (isActivePaused && !hasNetErr) {
+            togglePause();
+            return;
+        }
+    }
+
     if (bgConnected_) {
         BgQueueSlice slice = buildBgQueueSlice(tracks, idx);
         std::uint32_t outRev = 0;
@@ -986,10 +1131,11 @@ void FoliaAppController::playQueue(const std::vector<Track>& tracks, int startIn
         queue_ = tracks;
         queueIndex_ = idx;
         target = queue_[idx];
+        fgRecoverAttempts_ = 0;
         statusBanner_ = "正在解析音源: " + target.title;
         gen = playGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
-    playWorker_.post([this, target, gen]() { startPlaybackWorker(target, gen); }, true);
+    playWorker_.post([this, target, gen]() { startPlaybackWorker(target, gen, 0.0, false); }, true);
 }
 
 void FoliaAppController::playQueueShuffled(const std::vector<Track>& tracks) {
@@ -1028,10 +1174,11 @@ void FoliaAppController::nextTrack() {
             queueIndex_ = (queueIndex_ + 1) % static_cast<int>(queue_.size());
         }
         next = queue_[queueIndex_];
+        fgRecoverAttempts_ = 0;
         statusBanner_ = "正在切歌: " + next.title;
         gen = playGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
-    playWorker_.post([this, next, gen]() { startPlaybackWorker(next, gen); }, true);
+    playWorker_.post([this, next, gen]() { startPlaybackWorker(next, gen, 0.0, false); }, true);
 }
 
 void FoliaAppController::prevTrack() {
@@ -1049,10 +1196,11 @@ void FoliaAppController::prevTrack() {
         if (queue_.empty()) return;
         queueIndex_ = (queueIndex_ - 1 + static_cast<int>(queue_.size())) % static_cast<int>(queue_.size());
         prev = queue_[queueIndex_];
+        fgRecoverAttempts_ = 0;
         statusBanner_ = "正在切歌: " + prev.title;
         gen = playGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
-    playWorker_.post([this, prev, gen]() { startPlaybackWorker(prev, gen); }, true);
+    playWorker_.post([this, prev, gen]() { startPlaybackWorker(prev, gen, 0.0, false); }, true);
 }
 
 void FoliaAppController::togglePause() {
@@ -1062,6 +1210,12 @@ void FoliaAppController::togglePause() {
             return;
         }
         bgConnected_ = bgClient_.isConnected();
+    }
+    const PlaybackState st = audio_.state();
+    if (st == PlaybackState::Error ||
+        (st == PlaybackState::Paused && audio_.netState() == BgNetState::NetError)) {
+        recoverForegroundTrackAt(audio_.currentTimeSec(), false, true);
+        return;
     }
     audio_.togglePause();
 }
@@ -1132,10 +1286,80 @@ void FoliaAppController::fetchCoverAndLyricsWorker(Track track, std::uint64_t pl
     }
 }
 
-void FoliaAppController::startPlaybackWorker(Track track, std::uint64_t playGen) {
+void FoliaAppController::recoverForegroundTrackAt(double resumePosSec, bool urlExpired, bool manualTrigger) {
+    Track cur;
+    std::uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (queue_.empty() || queueIndex_ < 0 || queueIndex_ >= static_cast<int>(queue_.size())) {
+            return;
+        }
+        if (manualTrigger) {
+            fgRecoverAttempts_ = 0;
+        } else {
+            if (fgRecoverAttempts_ >= 2) {
+                statusBanner_ = "网络异常 · 点击播放重试";
+                audio_.setNetState(BgNetState::NetError);
+                return;
+            }
+            ++fgRecoverAttempts_;
+        }
+        cur = queue_[queueIndex_];
+        statusBanner_ = urlExpired ? "直链已过期，正在刷新续播..." : "网络波动，正在断点续播...";
+        gen = playGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    }
+    audio_.setNetState(urlExpired ? BgNetState::RefreshingUrl : BgNetState::Reconnecting);
+    const double safePos = std::max(0.0, resumePosSec);
+    playWorker_.post([this, cur, gen, safePos, manualTrigger]() {
+        if (!manualTrigger) {
+            for (int i = 0; i < 12; ++i) {
+                if (playGeneration_.load(std::memory_order_acquire) != gen) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+        startPlaybackWorker(cur, gen, safePos, true);
+    }, true);
+}
+
+void FoliaAppController::startPlaybackWorker(
+    Track track,
+    std::uint64_t playGen,
+    double startPosSec,
+    bool isRecovery) {
     auto isStale = [&]() {
         return playGeneration_.load(std::memory_order_acquire) != playGen;
     };
+
+    // Standalone foreground mode: check shared disk cache before hitting network API!
+    std::string cacheKey;
+    if (track.source != SourceId::Local) {
+        ensureLocalCacheInitialized();
+        cacheKey = AudioCacheManager::makeKey(track.source, track.id, preferredQuality_);
+        localCache_.setActiveKey(cacheKey);
+        if (!isRecovery) {
+            if (auto cachedPath = localCache_.lookupAndTouch(cacheKey)) {
+                if (isStale()) return;
+                StreamInfo cachedStream;
+                cachedStream.url = *cachedPath;
+                cachedStream.actualQuality = preferredQuality_;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    currentStream_ = cachedStream;
+                    currentLyrics_ = LyricDocument{};
+                    currentLyrics_.sourceLabel = "歌词匹配中...";
+                    statusBanner_ = std::string(sourceDisplayName(track.source)) + " · 缓存直播";
+                }
+                StreamCacheOptions cacheOpt;
+                cacheOpt.isCachedLocal = true;
+                audio_.playStream(cachedStream, track.durationSec, startPosSec, cacheOpt);
+                fetchCoverAndLyricsWorker(std::move(track), playGen);
+                return;
+            }
+        }
+        audio_.setNetState(isRecovery ? BgNetState::RefreshingUrl : BgNetState::ResolvingUrl);
+    } else if (localCacheInited_.load(std::memory_order_acquire)) {
+        localCache_.setActiveKey({});
+    }
 
     auto source = registry_.get(track.source);
     if (!source) return;
@@ -1149,8 +1373,12 @@ void FoliaAppController::startPlaybackWorker(Track track, std::uint64_t playGen)
     if (isStale()) return;
 
     if (stream.url.empty()) {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        statusBanner_ = stream.error.empty() ? "无法播放此歌曲" : stream.error;
+        const std::string err = stream.error.empty() ? "无法播放此歌曲" : stream.error;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            statusBanner_ = err;
+        }
+        audio_.markError(err);
         return;
     }
 
@@ -1163,7 +1391,13 @@ void FoliaAppController::startPlaybackWorker(Track track, std::uint64_t playGen)
             (stream.isTrial ? "试听片段" : audioQualityLabel(stream.actualQuality));
     }
 
-    audio_.playStream(stream, track.durationSec);
+    StreamCacheOptions cacheOpt;
+    if (track.source != SourceId::Local && !cacheKey.empty() && startPosSec <= 0.25 &&
+        !stream.isTrial && localCache_.limitMb() > 0) {
+        cacheOpt.cache = &localCache_;
+        cacheOpt.cacheKey = cacheKey;
+    }
+    audio_.playStream(stream, track.durationSec, startPosSec, std::move(cacheOpt));
     fetchCoverAndLyricsWorker(std::move(track), playGen);
 }
 
@@ -1697,6 +1931,7 @@ void FoliaAppController::saveVault() {
     j["daylight"] = daylightMode_;
     j["ui_sound"] = uiSoundEnabled_;
     j["lyric_offset_ms"] = lyricOffsetMs_;
+    j["cache_limit_mb"] = cacheLimitMb_;
     CredentialVault::saveEncryptedFile(kVaultPath, j.dump(), kVaultLocalKey);
     if (bgConnected_) {
         bgClient_.reloadVault();
@@ -1749,6 +1984,7 @@ void FoliaAppController::loadVault() {
     uiSoundEnabled_ = jsonBool(j, "ui_sound", true);
     audio_.setUiSoundEnabled(uiSoundEnabled_);
     lyricOffsetMs_ = jsonInt(j, "lyric_offset_ms", 0);
+    cacheLimitMb_ = static_cast<std::uint32_t>(std::max(0, jsonInt(j, "cache_limit_mb", 512)));
 }
 
 std::optional<Track> FoliaAppController::currentTrack() const {

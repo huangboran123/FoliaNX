@@ -10,6 +10,7 @@ add_compile_definitions(__SWITCH__ FOLIANX_SWITCH=1 FOLIANX_SYSMODULE=1 FOLIANX_
 
 # Only the minimal pure-core sources needed for 4-source streaming + lyrics + vault (zero FFmpeg/curl/Borealis!)
 set(CORE_SYS_SOURCES
+    "${ROOT}/core/source/audio_cache.cpp"
     "${ROOT}/core/source/color_extractor.cpp"
     "${ROOT}/core/source/crypto_vault.cpp"
     "${ROOT}/core/source/lyric_parser.cpp"

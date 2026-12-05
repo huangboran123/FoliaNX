@@ -2,6 +2,7 @@
 
 #include "folia/amll_lyrics.hpp"
 #include "folia/app/audio_engine.hpp"
+#include "folia/audio_cache.hpp"
 #include "folia/bg_ipc.hpp"
 #include "folia/color_extractor.hpp"
 #include "folia/http_client.hpp"
@@ -147,6 +148,15 @@ public:
     double playbackDurationSec() const;
     bool isPlaybackPlaying() const;
     bool isPlaybackPaused() const;
+    BgNetState playbackNetState() const;
+    std::uint8_t playbackBufferPercent() const;
+    std::uint8_t playbackRetryCount() const;
+    std::uint16_t playbackNetSpeedKBps() const;
+    std::uint32_t cacheLimitMb() const;
+    std::uint32_t cacheUsedMb() const;
+    std::uint32_t cacheTrackCount() const;
+    void cycleCacheLimitMb();
+    void clearAudioCache();
     AudioBands playbackBands() const;
     void adjustMasterVolume(float delta);
     bool reconnectBgSysmodule();
@@ -208,7 +218,9 @@ public:
     const AudioEngine& audio() const { return audio_; }
 
 private:
-    void startPlaybackWorker(Track track, std::uint64_t playGen);
+    void startPlaybackWorker(Track track, std::uint64_t playGen, double startPosSec = 0.0, bool isRecovery = false);
+    void recoverForegroundTrackAt(double resumePosSec, bool urlExpired, bool manualTrigger);
+    void ensureLocalCacheInitialized();
     void fetchCoverAndLyricsWorker(Track track, std::uint64_t playGen);
     void pollBgServiceOnUi(float dtSec);
     void importBgQueueSnapshot();
@@ -224,6 +236,8 @@ private:
     std::shared_ptr<NavidromeDirectSource> navidromeSource_;
     OmniSourceRegistry registry_;
     AudioEngine audio_;
+    AudioCacheManager localCache_;
+    std::atomic<bool> localCacheInited_{false};
     BgIpcClient bgClient_;
     bool bgConnected_ = false;
     BgStatus bgStatus_{};
@@ -232,6 +246,8 @@ private:
     std::string lastSyncedBgTrackId_;
     float bgPollTimer_ = 0.0f;
     float bgSeekHoldTimer_ = 0.0f;
+    std::uint32_t cacheLimitMb_ = 512;
+    int fgRecoverAttempts_ = 0;
 
     // UI state (main thread)
     AppSurface surface_ = AppSurface::Home;

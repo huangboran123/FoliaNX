@@ -15,6 +15,7 @@
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <thread>
 
 #if defined(__SWITCH__)
 #include <switch.h>
@@ -453,6 +454,8 @@ bool BgServiceController::init() {
     workerStarted_ = true;
 #endif
 
+    cache_.init("sdmc:/switch/FoliaNX/cache");
+
     audio_.setOnTrackEnded([this]() {
         BgLoopMode mode;
         {
@@ -469,6 +472,9 @@ bool BgServiceController::init() {
         } else {
             nextTrack();
         }
+    });
+    audio_.setOnStreamNeedRecover([this](double resumePosSec, bool urlExpired) {
+        recoverCurrentTrackAt(resumePosSec, urlExpired, false);
     });
     audio_.init();
 
@@ -554,6 +560,11 @@ void BgServiceController::loadBgState() {
         audio_.setMusicVolume(mv);
         audio_.setGameVolume(gv);
 
+        const int savedCacheLimit = jsonInt(j, "cache_limit_mb", 512);
+        const std::uint32_t clampedLimit = static_cast<std::uint32_t>(std::max(0, savedCacheLimit));
+        desiredCacheLimitMb_.store(clampedLimit, std::memory_order_release);
+        cache_.setLimitMb(clampedLimit);
+
         std::lock_guard<std::mutex> lock(stateMutex_);
         loopMode_ = static_cast<BgLoopMode>(std::clamp(jsonInt(j, "loop_mode", 0), 0, 2));
 
@@ -601,10 +612,11 @@ void BgServiceController::saveBgState() {
             qCount = std::min<std::size_t>(queue_.size(), kMaxBgQueueTracks);
         }
 
-        char hdr[160];
+        const std::uint32_t cacheLim = cache_.limitMb();
+        char hdr[200];
         std::snprintf(hdr, sizeof(hdr),
-                      "{\"music_volume\":%.3f,\"game_volume\":%.3f,\"loop_mode\":%d,\"queue_index\":%d,\"queue\":[",
-                      mv, gv, loopM, qIdx);
+                      "{\"music_volume\":%.3f,\"game_volume\":%.3f,\"loop_mode\":%d,\"cache_limit_mb\":%u,\"queue_index\":%d,\"queue\":[",
+                      mv, gv, loopM, cacheLim, qIdx);
         ofs << hdr;
 
         std::string itemBuf;
@@ -669,6 +681,7 @@ bool BgServiceController::setQueueFromJson(
             coverRgba_.shrink_to_fit();
             ++coverRevision_;
             statusMessage_ = autoPlay ? ("正在加载: " + target.title) : "队列已同步";
+            recoverAttempts_ = 0;
             gen = playGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
         }
         if (outQueueRev) *outQueueRev = newRev;
@@ -809,7 +822,11 @@ void BgServiceController::fetchCoverAndExtractColor(const Track& track, std::uin
     ++coverRevision_;
 }
 
-void BgServiceController::resolveAndStartTrack(const Track& track, std::uint64_t gen, double startPosSec) {
+void BgServiceController::resolveAndStartTrack(
+    const Track& track,
+    std::uint64_t gen,
+    double startPosSec,
+    bool isRecovery) {
     if (playGen_.load(std::memory_order_acquire) != gen || stopping_.load(std::memory_order_acquire)) {
         return;
     }
@@ -818,21 +835,49 @@ void BgServiceController::resolveAndStartTrack(const Track& track, std::uint64_t
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         pref = preferredQuality_;
-        statusMessage_ = std::string(sourceDisplayName(track.source)) + " · 正在解析音源...";
+        statusMessage_ = std::string(sourceDisplayName(track.source)) +
+                         (isRecovery ? " · 正在重新连接..." : " · 正在解析音源...");
     }
 
-    // Refresh vault lazily if online track & source not yet logged in
+    // Check shared disk audio cache first for online tracks (zero network latency on cache hit!)
+    std::string cacheKey;
     if (track.source != SourceId::Local) {
+        cacheKey = AudioCacheManager::makeKey(track.source, track.id, pref);
+        cache_.setActiveKey(cacheKey);
+        if (!isRecovery) {
+            if (auto cachedPath = cache_.lookupAndTouch(cacheKey)) {
+                if (playGen_.load(std::memory_order_acquire) != gen) return;
+                StreamInfo cachedStream;
+                cachedStream.url = *cachedPath;
+                cachedStream.actualQuality = pref;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    currentStream_ = cachedStream;
+                    statusMessage_ = std::string(sourceDisplayName(track.source)) + " · 缓存直播";
+                }
+                BgStreamCacheOptions cacheOpt;
+                cacheOpt.isCachedLocal = true;
+                audio_.playStream(cachedStream, track.durationSec, startPosSec, cacheOpt);
+                fetchCoverAndExtractColor(track, gen);
+                return;
+            }
+        }
+        audio_.setNetState(isRecovery ? BgNetState::RefreshingUrl : BgNetState::ResolvingUrl);
+
+        // Refresh vault lazily if online track & source not yet logged in
         auto src = registry_.get(track.source);
         if (src && !src->getAccount().loggedIn) {
             loadVaultLockedOrAsync();
         }
+    } else {
+        cache_.setActiveKey({});
     }
 
     auto src = registry_.get(track.source);
     if (!src) {
         std::lock_guard<std::mutex> lock(stateMutex_);
         statusMessage_ = "未找到对应音源模块";
+        audio_.markError(statusMessage_);
         return;
     }
 
@@ -848,9 +893,12 @@ void BgServiceController::resolveAndStartTrack(const Track& track, std::uint64_t
     }
 
     if (stream.url.empty()) {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        statusMessage_ = stream.error.empty() ? "未能解析可用音频流" : stream.error;
-        audio_.stop();
+        const std::string err = stream.error.empty() ? "未能解析可用音频流" : stream.error;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            statusMessage_ = err;
+        }
+        audio_.markError(err);
         return;
     }
 
@@ -860,16 +908,74 @@ void BgServiceController::resolveAndStartTrack(const Track& track, std::uint64_t
         statusMessage_ = std::string(sourceDisplayName(track.source)) + " · " + audioQualityLabel(stream.actualQuality);
     }
 
-    audio_.playStream(stream, track.durationSec, startPosSec);
+    BgStreamCacheOptions cacheOpt;
+    if (track.source != SourceId::Local && !cacheKey.empty() && startPosSec <= 0.25 &&
+        !stream.isTrial && cache_.limitMb() > 0) {
+        cacheOpt.cache = &cache_;
+        cacheOpt.cacheKey = cacheKey;
+    }
+    audio_.playStream(stream, track.durationSec, startPosSec, std::move(cacheOpt));
 
     // Fetch small album art thumbnail + extract cover theme colors for the Tesla overlay
     fetchCoverAndExtractColor(track, gen);
 }
 
+void BgServiceController::recoverCurrentTrackAt(double resumePosSec, bool urlExpired, bool manualTrigger) {
+    Track cur;
+    std::uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (queue_.empty() || queueIndex_ < 0 || queueIndex_ >= static_cast<int>(queue_.size())) {
+            return;
+        }
+        if (manualTrigger) {
+            recoverAttempts_ = 0;
+        } else {
+            if (recoverAttempts_ >= 2) {
+                statusMessage_ = "网络异常 · 按播放键重试";
+                audio_.setNetState(BgNetState::NetError);
+                return;
+            }
+            ++recoverAttempts_;
+        }
+        cur = queue_[queueIndex_];
+        statusMessage_ = urlExpired ? "直链已过期，正在刷新续播..." : "网络波动，正在断点续播...";
+        gen = playGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    }
+
+    audio_.setNetState(urlExpired ? BgNetState::RefreshingUrl : BgNetState::Reconnecting);
+    const double safePos = std::max(0.0, resumePosSec);
+    postWork([this, cur, gen, safePos, manualTrigger]() {
+        if (!manualTrigger) {
+            for (int i = 0; i < 12; ++i) {
+                if (stopping_.load(std::memory_order_acquire) ||
+                    playGen_.load(std::memory_order_acquire) != gen) {
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+        resolveAndStartTrack(cur, gen, safePos, true);
+    }, true);
+}
+
 void BgServiceController::playPause() {
     const BgPlayState st = audio_.state();
-    if (st == BgPlayState::Playing || st == BgPlayState::Paused) {
-        audio_.togglePause();
+    const BgNetState ns = audio_.netState();
+    if (st == BgPlayState::Playing) {
+        audio_.setPaused(true);
+        return;
+    }
+    if (st == BgPlayState::Paused) {
+        if (ns == BgNetState::NetError) {
+            recoverCurrentTrackAt(audio_.currentTimeSec(), false, true);
+        } else {
+            audio_.setPaused(false);
+        }
+        return;
+    }
+    if (st == BgPlayState::Error || (st == BgPlayState::Loading && ns == BgNetState::NetError)) {
+        recoverCurrentTrackAt(audio_.currentTimeSec(), false, true);
         return;
     }
     // If Idle with a restored queue, start playing current index automatically!
@@ -888,6 +994,13 @@ void BgServiceController::playPause() {
 }
 
 void BgServiceController::setPaused(bool paused) {
+    if (!paused) {
+        const BgPlayState st = audio_.state();
+        if (st == BgPlayState::Error || audio_.netState() == BgNetState::NetError) {
+            recoverCurrentTrackAt(audio_.currentTimeSec(), false, true);
+            return;
+        }
+    }
     audio_.setPaused(paused);
 }
 
@@ -919,6 +1032,7 @@ void BgServiceController::nextTrack() {
         coverRgba_.clear();
         ++coverRevision_;
         statusMessage_ = "正在切歌: " + next.title;
+        recoverAttempts_ = 0;
         gen = playGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
     postWork([this, next, gen]() {
@@ -940,6 +1054,7 @@ void BgServiceController::prevTrack() {
         coverRgba_.clear();
         ++coverRevision_;
         statusMessage_ = "正在切歌: " + prev.title;
+        recoverAttempts_ = 0;
         gen = playGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
     postWork([this, prev, gen]() {
@@ -961,6 +1076,7 @@ void BgServiceController::playIndex(std::uint32_t index) {
         coverRgba_.clear();
         ++coverRevision_;
         statusMessage_ = "正在加载: " + target.title;
+        recoverAttempts_ = 0;
         gen = playGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
     postWork([this, target, gen]() {
@@ -1005,6 +1121,20 @@ void BgServiceController::setAudioQuality(AudioQuality q) {
 void BgServiceController::setLyricOffsetMs(std::int32_t offsetMs) {
     std::lock_guard<std::mutex> lock(stateMutex_);
     lyricOffsetMs_ = std::clamp(offsetMs, -5000, 5000);
+}
+
+void BgServiceController::setCacheLimitMb(std::uint32_t limitMb) {
+    desiredCacheLimitMb_.store(limitMb, std::memory_order_release);
+    postWork([this, limitMb]() {
+        cache_.setLimitMb(limitMb);
+        saveBgState();
+    }, false);
+}
+
+void BgServiceController::clearAudioCache() {
+    postWork([this]() {
+        cache_.clearAll();
+    }, false);
 }
 
 void BgServiceController::loadLocalLibraryAndPlayAsync() {
@@ -1053,6 +1183,17 @@ void BgServiceController::fillStatus(BgStatus& out) const {
     out.musicVolume = audio_.musicVolume();
     out.gameVolume = audio_.gameVolume();
     out.gameAudioAvailable = audio_.isGameAudioAvailable() ? 1u : 0u;
+    out.netState = static_cast<std::uint8_t>(audio_.netState());
+    out.bufferPercent = audio_.bufferPercent();
+    out.retryCount = audio_.retryCount();
+    out.netSpeedKBps = audio_.netSpeedKBps();
+
+    const AudioCacheStats cstats = cache_.stats();
+    out.cacheLimitMb = desiredCacheLimitMb_.load(std::memory_order_acquire);
+    std::uint32_t usedMb = static_cast<std::uint32_t>((cstats.usedBytes + (512u * 1024u)) / (1024u * 1024u));
+    if (usedMb == 0 && cstats.usedBytes > 0) usedMb = 1;
+    out.cacheUsedMb = usedMb;
+    out.cacheTrackCount = cstats.trackCount;
 
     const AudioBands bands = audio_.latestBands();
     out.bassEnergy = bands.bass;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "folia/amll_lyrics.hpp"
+#include "folia/audio_cache.hpp"
 #include "folia/bg_ipc.hpp"
 #include "folia/local_source.hpp"
 #include "folia/music_source.hpp"
@@ -66,6 +67,8 @@ public:
     void setLyricPosition(BgLyricPosition pos);
     void setAudioQuality(AudioQuality q);
     void setLyricOffsetMs(std::int32_t offsetMs);
+    void setCacheLimitMb(std::uint32_t limitMb);
+    void clearAudioCache();
 
     void reloadVaultAsync();
     void loadLocalLibraryAndPlayAsync();
@@ -80,7 +83,8 @@ private:
     void loadVaultLockedOrAsync();
     void loadBgState();
     void saveBgState();
-    void resolveAndStartTrack(const Track& track, std::uint64_t gen, double startPosSec = 0.0);
+    void resolveAndStartTrack(const Track& track, std::uint64_t gen, double startPosSec = 0.0, bool isRecovery = false);
+    void recoverCurrentTrackAt(double resumePosSec, bool urlExpired, bool manualTrigger);
     void fetchCoverAndExtractColor(const Track& track, std::uint64_t gen);
 
     std::shared_ptr<SwitchNativeHttpClient> http_;
@@ -90,6 +94,7 @@ private:
     std::shared_ptr<QqDirectSource> qqSource_;
     std::shared_ptr<NavidromeDirectSource> navidromeSource_;
     OmniSourceRegistry registry_;
+    AudioCacheManager cache_;
     BgAudioEngine audio_;
 
     mutable std::mutex stateMutex_;
@@ -112,6 +117,8 @@ private:
     BgLoopMode loopMode_ = BgLoopMode::All;
     AudioQuality preferredQuality_ = AudioQuality::ExHigh;
     std::int32_t lyricOffsetMs_ = 0;
+    int recoverAttempts_ = 0;
+    std::atomic<std::uint32_t> desiredCacheLimitMb_{512};
     std::atomic<bool> gameVolWake_{true};
     std::atomic<bool> stateSaveDirty_{false};
 

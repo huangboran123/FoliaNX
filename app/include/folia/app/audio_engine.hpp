@@ -1,6 +1,8 @@
 #pragma once
 
 #include "folia/app/ui_sfx.hpp"
+#include "folia/audio_cache.hpp"
+#include "folia/bg_ipc.hpp"
 #include "folia/dsp_engine.hpp"
 #include "folia/http_client.hpp"
 #include "folia/types.hpp"
@@ -31,6 +33,12 @@ enum class PlaybackState {
     Error,
 };
 
+struct StreamCacheOptions {
+    AudioCacheManager* cache = nullptr;
+    std::string cacheKey;
+    bool isCachedLocal = false;
+};
+
 // Native Switch audio engine: FFmpeg 7.1 streaming decode + real-time DSP/FFT + libnx audren 48kHz output
 class AudioEngine {
 public:
@@ -43,12 +51,17 @@ public:
     bool init();
     void shutdown();
 
-    // Opens a local path or HTTPS StreamInfo asynchronously with optional crossfade from previous track
-    void playStream(const StreamInfo& stream, double knownDurationSec = 0.0);
+    // Opens a local path or HTTPS StreamInfo asynchronously with optional crossfade & start offset
+    void playStream(
+        const StreamInfo& stream,
+        double knownDurationSec = 0.0,
+        double startPosSec = 0.0,
+        StreamCacheOptions cacheOpt = {});
     void stop();
     void setPaused(bool paused);
     void togglePause();
     void seekTo(double targetSec);
+    void markError(const std::string& errMsg);
 
     void setDspParams(const DspParams& params);
     DspParams getDspParams() const;
@@ -61,12 +74,18 @@ public:
     PlaybackState state() const { return state_.load(std::memory_order_acquire); }
     bool isPlaying() const { return state() == PlaybackState::Playing; }
     bool isPaused() const { return state() == PlaybackState::Paused; }
+    BgNetState netState() const { return netState_.load(std::memory_order_acquire); }
+    void setNetState(BgNetState st) { netState_.store(st, std::memory_order_release); }
+    std::uint8_t bufferPercent() const { return bufferPercent_.load(std::memory_order_acquire); }
+    std::uint8_t retryCount() const { return retryCount_.load(std::memory_order_acquire); }
+    std::uint16_t netSpeedKBps() const { return netSpeedKBps_.load(std::memory_order_acquire); }
     double currentTimeSec() const;
     double durationSec() const { return durationSec_.load(std::memory_order_acquire); }
     std::string lastError() const;
     AudioBands latestBands() const { return dsp_.latestBands(); }
 
     void setOnTrackEnded(std::function<void()> cb);
+    void setOnStreamNeedRecover(std::function<void(double resumePosSec, bool urlExpired)> cb);
 
 private:
     void decodeThreadMain();
@@ -80,6 +99,10 @@ private:
     std::atomic<bool> initialized_{false};
     std::atomic<bool> quitting_{false};
     std::atomic<PlaybackState> state_{PlaybackState::Idle};
+    std::atomic<BgNetState> netState_{BgNetState::Idle};
+    std::atomic<std::uint8_t> bufferPercent_{0};
+    std::atomic<std::uint8_t> retryCount_{0};
+    std::atomic<std::uint16_t> netSpeedKBps_{0};
     std::atomic<bool> paused_{false};
     std::atomic<double> durationSec_{0.0};
     std::atomic<std::uint64_t> playedFrames_{0};
@@ -90,6 +113,8 @@ private:
     std::condition_variable cmdCv_;
     StreamInfo pendingStream_;
     double pendingDuration_ = 0.0;
+    double pendingStartPos_ = 0.0;
+    StreamCacheOptions pendingCacheOpt_{};
     bool hasPendingOpen_ = false;
     bool hasPendingStop_ = false;
     bool hasPendingSeek_ = false;
@@ -106,6 +131,7 @@ private:
 
     std::mutex cbMutex_;
     std::function<void()> onTrackEnded_;
+    std::function<void(double resumePosSec, bool urlExpired)> onStreamNeedRecover_;
 
 #if defined(__SWITCH__)
     static void* decodeThreadEntry(void* arg);

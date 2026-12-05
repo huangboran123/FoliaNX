@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(FoliaNXSwitch LANGUAGES C CXX)
 
-set(FOLIANX_VERSION "0.1.1")
+set(FOLIANX_VERSION "0.1.2")
 set(FOLIANX_BOREALIS_DIR "" CACHE PATH "Pinned xfangfang/borealis checkout")
 set(MEDIA_PORTLIBS "$ENV{DEVKITPRO}/portlibs/switch" CACHE PATH "Switch FFmpeg/mbedTLS/FreeType/Mesa portlibs")
 set(GLFW_PORTLIBS "$ENV{DEVKITPRO}/portlibs/switch" CACHE PATH "Switch glfw3 portlibs")
@@ -40,6 +40,7 @@ link_directories(
 add_subdirectory("${FOLIANX_BOREALIS_DIR}/library" borealis-build)
 
 set(CORE_SOURCES
+    "${ROOT}/core/source/audio_cache.cpp"
     "${ROOT}/core/source/crypto_vault.cpp"
     "${ROOT}/core/source/lyric_parser.cpp"
     "${ROOT}/core/source/amll_lyrics.cpp"

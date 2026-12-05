@@ -1,5 +1,6 @@
 #include "folia/app/folia_home_view.hpp"
 #include "folia/app/ui_theme.hpp"
+#include "folia/audio_cache.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1668,7 +1669,7 @@ int FoliaRootView::settingsActionCount(int category) const {
     if (category == 0) return 4;
     if (category == 1) return 4;
     if (category == 2) return 5;
-    return 7;
+    return 9;
 }
 
 void FoliaRootView::activateSettingsAction(int category, int actionIdx) {
@@ -1774,7 +1775,9 @@ void FoliaRootView::activateSettingsAction(int category, int actionIdx) {
             app_.playUiSound(UiSound::FocusError);
         }
     }
-    else if (actionIdx == 6) { app_.playUiSound(UiSound::Click); app_.rescanLocalLibraryAsync(); }
+    else if (actionIdx == 6) { app_.cycleCacheLimitMb(); app_.playUiSound(UiSound::SliderTick); }
+    else if (actionIdx == 7) { app_.clearAudioCache(); app_.playUiSound(UiSound::Back); }
+    else if (actionIdx == 8) { app_.playUiSound(UiSound::Click); app_.rescanLocalLibraryAsync(); }
 }
 
 void FoliaRootView::drawSettingsSurface(NVGcontext* vg, float width, float height) {
@@ -1973,6 +1976,19 @@ void FoliaRootView::drawSettingsSurface(NVGcontext* vg, float width, float heigh
         const std::string bgRowVal = app_.isBgSysmoduleConnected()
             ? "已连接 · 四源后台续播就绪"
             : "未启用 (按 A 重试连接)";
+        const std::uint32_t cLimit = app_.cacheLimitMb();
+        const std::uint32_t cUsed = app_.cacheUsedMb();
+        const std::uint32_t cCount = app_.cacheTrackCount();
+        std::string cacheLimitVal;
+        if (cLimit == 0) {
+            cacheLimitVal = "已关闭 · 不占用空间";
+        } else {
+            cacheLimitVal = AudioCacheManager::formatLimitLabel(cLimit) +
+                " · 已用 " + std::to_string(cUsed) + " MB (" + std::to_string(cCount) + " 首)";
+        }
+        const std::string clearCacheVal = (cCount > 0 || cUsed > 0)
+            ? ("点击释放 " + std::to_string(cUsed) + " MB (" + std::to_string(cCount) + " 首)")
+            : "当前无缓存文件";
         actions = {
             {"偏好在线音质", audioQualityLabel(app_.preferredQuality()), false},
             {"歌词舞台主题风格", visualizerStyleName(app_.visualizerStyle()), false},
@@ -1980,15 +1996,17 @@ void FoliaRootView::drawSettingsSurface(NVGcontext* vg, float width, float heigh
             {"日间 / 夜间配色模式", app_.isDaylightMode() ? "日间柔光" : "深邃暗夜", false},
             {"按键交互音效", app_.isUiSoundEnabled() ? "开启 (Switch 风格)" : "关闭", false},
             {"后台播放模块 (folia-sys)", bgRowVal, false},
+            {"音频缓存上限 (自动淘汰最少播放)", cacheLimitVal, false},
+            {"清空本地音频缓存", clearCacheVal, false},
             {"重新扫描本地 SD 卡曲库", "sdmc:/music", true},
         };
     }
 
     const float btnX = rightX + 18.0f;
     const float btnW = qrMatchesCat ? (rightW - 300.0f) : (rightW - 36.0f);
-    const float btnStartY = hasSummaryCard ? (topY + 128.0f) : (topY + 52.0f);
-    const float btnH = 52.0f;
-    const float btnStride = 62.0f;
+    const float btnStartY = hasSummaryCard ? (topY + 128.0f) : (topY + 50.0f);
+    const float btnH = hasSummaryCard ? 52.0f : 44.0f;
+    const float btnStride = hasSummaryCard ? 62.0f : 52.0f;
 
     setSans(vg);
     for (int i = 0; i < static_cast<int>(actions.size()); ++i) {
@@ -2243,18 +2261,89 @@ void FoliaRootView::drawBottomDock(NVGcontext* vg, float width, float height, bo
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
     nvgFontSize(vg, 14.5f);
     nvgFillColor(vg, ui.textPrimary);
-    nvgText(vg, fpX + 60.0f, barY + 9.0f, track ? truncateUtf8(track->title, 28).c_str() : "FoliaNX · 辞曲新境", nullptr);
+    nvgText(vg, fpX + 60.0f, barY + 9.0f, track ? truncateUtf8(track->title, 22).c_str() : "FoliaNX · 辞曲新境", nullptr);
 
     nvgFontSize(vg, 11.8f);
     nvgFillColor(vg, ui.textSecondary);
-    nvgText(vg, fpX + 60.0f, barY + 30.0f, track ? truncateUtf8(track->artist, 28).c_str() : "点按封面进入歌单  ·  [ZR] 沉浸歌词舞台", nullptr);
+    nvgText(vg, fpX + 60.0f, barY + 30.0f, track ? truncateUtf8(track->artist, 22).c_str() : "点按封面进入歌单  ·  [ZR] 沉浸歌词舞台", nullptr);
+
+    // Live network loading / cache status pill (positioned cleanly to the left of mini progress bar)
+    const float pBarX = fpX + fpW - 256.0f;
+    const float pBarW = 148.0f;
+    if (track && pBarX > fpX + 340.0f) {
+        const BgNetState ns = app_.playbackNetState();
+        const std::uint8_t bufPct = app_.playbackBufferPercent();
+        const std::uint16_t spd = app_.playbackNetSpeedKBps();
+        const std::uint8_t retry = app_.playbackRetryCount();
+
+        std::string badgeTxt;
+        NVGcolor dotCol = ui.accent;
+        if (ns == BgNetState::CachedLocal) {
+            badgeTxt = "缓存直播";
+            dotCol = ui.isDaylight ? nvgRGB(22, 163, 74) : nvgRGB(74, 222, 128);
+        } else if (ns == BgNetState::ResolvingUrl) {
+            badgeTxt = "解析直链...";
+            dotCol = nvgRGB(245, 180, 66);
+        } else if (ns == BgNetState::Connecting) {
+            badgeTxt = "连接中...";
+            dotCol = nvgRGB(245, 180, 66);
+        } else if (ns == BgNetState::Buffering) {
+            char b[48];
+            if (spd > 0) std::snprintf(b, sizeof(b), "缓冲 %u%% · %uKB/s", bufPct, spd);
+            else if (bufPct > 0) std::snprintf(b, sizeof(b), "缓冲 %u%%", bufPct);
+            else std::snprintf(b, sizeof(b), "缓冲中...");
+            badgeTxt = b;
+            dotCol = nvgRGB(245, 180, 66);
+        } else if (ns == BgNetState::Reconnecting) {
+            char b[48];
+            if (retry > 0) std::snprintf(b, sizeof(b), "重连中(%u/3)", retry);
+            else std::snprintf(b, sizeof(b), "重连中...");
+            badgeTxt = b;
+            dotCol = nvgRGB(251, 146, 60);
+        } else if (ns == BgNetState::RefreshingUrl) {
+            badgeTxt = "刷新直链...";
+            dotCol = nvgRGB(251, 146, 60);
+        } else if (ns == BgNetState::NetError) {
+            badgeTxt = "网络异常";
+            dotCol = nvgRGB(239, 68, 68);
+        } else if (ns == BgNetState::Streaming && spd > 0 && bufPct < 98) {
+            char b[48];
+            std::snprintf(b, sizeof(b), "缓冲 %u%% · %uKB/s", bufPct, spd);
+            badgeTxt = b;
+            dotCol = ui.accent;
+        }
+
+        if (!badgeTxt.empty()) {
+            nvgFontSize(vg, 11.2f);
+            const float tw = nvgTextBounds(vg, 0.0f, 0.0f, badgeTxt.c_str(), nullptr, nullptr);
+            const float pillW = std::min(176.0f, tw + 26.0f);
+            const float pillH = 22.0f;
+            const float pillX = pBarX - 16.0f - pillW;
+            const float pillY = barY + (barH - pillH) * 0.5f;
+
+            nvgBeginPath(vg);
+            nvgRoundedRect(vg, pillX, pillY, pillW, pillH, pillH * 0.5f);
+            nvgFillColor(vg, nvgRGBAf(dotCol.r, dotCol.g, dotCol.b, ui.isDaylight ? 0.14f : 0.18f));
+            nvgFill(vg);
+            nvgStrokeColor(vg, nvgRGBAf(dotCol.r, dotCol.g, dotCol.b, 0.45f));
+            nvgStrokeWidth(vg, 1.0f);
+            nvgStroke(vg);
+
+            nvgBeginPath(vg);
+            nvgCircle(vg, pillX + 10.5f, pillY + pillH * 0.5f, 3.2f);
+            nvgFillColor(vg, dotCol);
+            nvgFill(vg);
+
+            nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+            nvgFillColor(vg, ui.isDaylight ? dotCol : nvgRGBA(245, 248, 255, 236));
+            nvgText(vg, pillX + 18.0f, pillY + pillH * 0.5f, badgeTxt.c_str(), nullptr);
+        }
+    }
 
     // Mini progress bar inside capsule (center-right)
     const double curSec = app_.playbackPositionSec();
     const double durSec = std::max(1.0, app_.playbackDurationSec());
     const float prog = static_cast<float>(std::clamp(curSec / durSec, 0.0, 1.0));
-    const float pBarX = fpX + fpW - 256.0f;
-    const float pBarW = 148.0f;
     if (pBarX > fpX + 300.0f) {
         nvgBeginPath(vg);
         nvgRoundedRect(vg, pBarX, barY + 25.0f, pBarW, 4.0f, 2.0f);
@@ -2593,9 +2682,9 @@ void FoliaRootView::handleTouchPoint(float px, float py) {
              (settingsCategoryIdx_ == 1 && (qr.provider == QrLoginProvider::QqMobile || qr.provider == QrLoginProvider::QqWechat)));
         const float btnX = rightX + 18.0f;
         const float btnW = qrMatchesCat ? (rightW - 300.0f) : (rightW - 36.0f);
-        const float btnStartY = (settingsCategoryIdx_ == 3) ? (topY + 52.0f) : (topY + 128.0f);
+        const float btnStartY = (settingsCategoryIdx_ == 3) ? (topY + 50.0f) : (topY + 128.0f);
         if (px >= btnX && px <= btnX + btnW && py >= btnStartY && py < topY + contentH - 6.0f) {
-            const float stride = 62.0f;
+            const float stride = (settingsCategoryIdx_ == 3) ? 52.0f : 62.0f;
             int row = static_cast<int>((py - btnStartY) / stride);
             if (row >= 0 && row < settingsActionCount(settingsCategoryIdx_)) {
                 focusOnSettingsNav_ = false;

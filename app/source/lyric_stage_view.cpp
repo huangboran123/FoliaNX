@@ -979,6 +979,97 @@ void LyricStageRenderer::draw(
         nvgRestore(vg);
     }
 
+    // Live network / cache telemetry pill in Stage top-right (visible even when HUD fades on stall/error!)
+    {
+        const BgNetState ns = app.playbackNetState();
+        const std::uint8_t bufPct = app.playbackBufferPercent();
+        const std::uint16_t spd = app.playbackNetSpeedKBps();
+        const std::uint8_t retry = app.playbackRetryCount();
+        const bool urgent = (ns == BgNetState::ResolvingUrl || ns == BgNetState::Connecting ||
+                             ns == BgNetState::Buffering || ns == BgNetState::Reconnecting ||
+                             ns == BgNetState::RefreshingUrl || ns == BgNetState::NetError);
+        const float pillAlpha = urgent ? std::max(effChrome, 0.88f * chromeMix) : effChrome;
+
+        if (track && pillAlpha > 0.04f) {
+            const auto ui = makeUiTokens(pal);
+            std::string netTxt;
+            NVGcolor dotCol = ui.accent;
+            if (ns == BgNetState::CachedLocal) {
+                netTxt = "缓存直播";
+                dotCol = ui.isDaylight ? nvgRGB(22, 163, 74) : nvgRGB(74, 222, 128);
+            } else if (ns == BgNetState::LocalFile) {
+                netTxt = "本地无损直读";
+                dotCol = ui.accent;
+            } else if (ns == BgNetState::ResolvingUrl) {
+                netTxt = "正在解析音源...";
+                dotCol = nvgRGB(245, 180, 66);
+            } else if (ns == BgNetState::Connecting) {
+                netTxt = "正在连接服务器...";
+                dotCol = nvgRGB(245, 180, 66);
+            } else if (ns == BgNetState::Buffering) {
+                char b[64];
+                if (spd > 0) std::snprintf(b, sizeof(b), "网络缓冲 %u%% · %u KB/s", bufPct, spd);
+                else if (bufPct > 0) std::snprintf(b, sizeof(b), "网络缓冲 %u%%", bufPct);
+                else std::snprintf(b, sizeof(b), "网络缓冲中...");
+                netTxt = b;
+                dotCol = nvgRGB(245, 180, 66);
+            } else if (ns == BgNetState::Reconnecting) {
+                char b[64];
+                if (retry > 0) std::snprintf(b, sizeof(b), "网络波动重连中 (%u/3)", retry);
+                else std::snprintf(b, sizeof(b), "网络波动重连中...");
+                netTxt = b;
+                dotCol = nvgRGB(251, 146, 60);
+            } else if (ns == BgNetState::RefreshingUrl) {
+                netTxt = "直链已过期 · 刷新续播中";
+                dotCol = nvgRGB(251, 146, 60);
+            } else if (ns == BgNetState::NetError) {
+                netTxt = "网络异常 · 按 A 重试";
+                dotCol = nvgRGB(239, 68, 68);
+            } else if (ns == BgNetState::Streaming) {
+                if (spd > 0 && bufPct < 98) {
+                    char b[64];
+                    std::snprintf(b, sizeof(b), "在线缓冲 %u%% · %u KB/s", bufPct, spd);
+                    netTxt = b;
+                } else {
+                    netTxt = "在线流畅播放";
+                }
+                dotCol = ui.accent;
+            }
+
+            if (!netTxt.empty()) {
+                nvgSave(vg);
+                if (chromeMix < 0.998f) {
+                    nvgTranslate(vg, 0.0f, -(1.0f - chromeMix) * 24.0f);
+                }
+                setFontSafe(vg, "sans");
+                nvgFontSize(vg, 13.0f);
+                const float tw = nvgTextBounds(vg, 0.0f, 0.0f, netTxt.c_str(), nullptr, nullptr);
+                const float pillW = tw + 34.0f;
+                const float pillH = 34.0f;
+                const float pillX = width - 268.0f - pillW;
+                const float pillY = 26.0f;
+
+                nvgBeginPath(vg);
+                nvgRoundedRect(vg, pillX, pillY, pillW, pillH, pillH * 0.5f);
+                nvgFillColor(vg, scaleAlpha(ui.pillBg, pillAlpha));
+                nvgFill(vg);
+                nvgStrokeColor(vg, nvgRGBAf(dotCol.r, dotCol.g, dotCol.b, 0.58f * pillAlpha));
+                nvgStrokeWidth(vg, 1.1f);
+                nvgStroke(vg);
+
+                nvgBeginPath(vg);
+                nvgCircle(vg, pillX + 14.0f, pillY + pillH * 0.5f, 4.0f);
+                nvgFillColor(vg, withAlpha(dotCol, pillAlpha));
+                nvgFill(vg);
+
+                nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+                nvgFillColor(vg, ui.isDaylight ? withAlpha(dotCol, pillAlpha) : scaleAlpha(ui.textPrimary, pillAlpha));
+                nvgText(vg, pillX + 24.0f, pillY + pillH * 0.5f, netTxt.c_str(), nullptr);
+                nvgRestore(vg);
+            }
+        }
+    }
+
     if (effChrome > 0.02f) {
         nvgSave(vg);
         if (chromeMix < 0.998f) {

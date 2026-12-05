@@ -301,6 +301,14 @@ bool dispatchIpcRequest(folia::sys::BgServiceController& ctrl, std::atomic<bool>
             writeCmifResponse(tls, 0, &out, sizeof(out));
             return true;
         }
+        case folia::BgCmdId::SetCacheLimitMb:
+            ctrl.setCacheLimitMb(readU32(0));
+            writeCmifResponse(tls, 0);
+            return true;
+        case folia::BgCmdId::ClearAudioCache:
+            ctrl.clearAudioCache();
+            writeCmifResponse(tls, 0);
+            return true;
         default:
             writeCmifResponse(tls, MAKERESULT(Module_Libnx, LibnxError_BadInput));
             return true;

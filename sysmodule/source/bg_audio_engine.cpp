@@ -68,8 +68,16 @@ void logAudioDiag(const char* tag, const char* msg) {
     std::fclose(fp);
 }
 
+// Live telemetry pointers shared between AsyncByteStream and BgAudioEngine.
+struct StreamTelemetry {
+    std::atomic<BgNetState>* netState = nullptr;
+    std::atomic<std::uint8_t>* bufferPercent = nullptr;
+    std::atomic<std::uint8_t>* retryCount = nullptr;
+    std::atomic<std::uint16_t>* netSpeedKBps = nullptr;
+};
+
 // Asynchronous single-connection HTTP/HTTPS + buffered local-SD prefetch stream.
-// The real-time audio decode thread ONLY reads from the in-RAM 512 KiB ring buffer,
+// The real-time audio decode thread ONLY reads from the in-RAM 256 KiB ring buffer,
 // completely decoupling playback from Wi-Fi RTT, TLS handshakes, and SD card fs IPC stalls.
 class AsyncByteStream {
 public:
@@ -80,7 +88,9 @@ public:
         const std::shared_ptr<SwitchNativeHttpClient>& http,
         std::atomic<std::uint64_t>* genPtr,
         std::uint64_t myGen,
-        std::atomic<bool>* quittingPtr) {
+        std::atomic<bool>* quittingPtr,
+        BgStreamCacheOptions cacheOpt,
+        StreamTelemetry telemetry) {
         close();
 
         stream_ = stream;
@@ -88,6 +98,8 @@ public:
         genPtr_ = genPtr;
         myGen_ = myGen;
         quittingPtr_ = quittingPtr;
+        cacheOpt_ = std::move(cacheOpt);
+        telemetry_ = telemetry;
         isHttp_ = (stream.url.rfind("http://", 0) == 0 || stream.url.rfind("https://", 0) == 0);
         if (isHttp_ && !http_) return false;
 
@@ -110,10 +122,23 @@ public:
             totalSize_ = -1;
             eof_ = false;
             ioError_ = false;
+            urlExpired_ = false;
             closing_ = false;
             seekRequested_ = false;
             seekTarget_ = 0;
             activeFetchGen_.fetch_add(1, std::memory_order_acq_rel);
+        }
+
+        if (isHttp_) {
+            setNetState(BgNetState::Connecting);
+            setBufferPercent(0);
+            setRetryCount(0);
+            setSpeedKBps(0);
+        } else {
+            setNetState(cacheOpt_.isCachedLocal ? BgNetState::CachedLocal : BgNetState::LocalFile);
+            setBufferPercent(100);
+            setRetryCount(0);
+            setSpeedKBps(0);
         }
 
         // Start low-priority producer thread (Horizon priority 50, strictly below audio thread at 32)
@@ -129,7 +154,7 @@ public:
         threadStarted_ = true;
 #endif
 
-        // Wait for initial header/frame warmup (32 KiB or EOF) before handing to decoder
+        // Wait for initial header/frame warmup (24 KiB or EOF) before handing to decoder
         std::unique_lock<std::mutex> lock(mutex_);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(14);
         while (!aborted() && !closing_) {
@@ -144,6 +169,8 @@ public:
             if (std::chrono::steady_clock::now() >= deadline) {
                 const bool haveEnough = (winEnd_ >= 4096);
                 if (!haveEnough) {
+                    ioError_ = true;
+                    setNetState(BgNetState::NetError);
                     lock.unlock();
                     close();
                 }
@@ -180,7 +207,6 @@ public:
         winStart_ = winEnd_ = readPos_ = 0;
         totalSize_ = -1;
         eof_ = false;
-        ioError_ = false;
         seekRequested_ = false;
     }
 
@@ -188,6 +214,16 @@ public:
         if (quittingPtr_ && quittingPtr_->load(std::memory_order_acquire)) return true;
         if (genPtr_ && genPtr_->load(std::memory_order_acquire) != myGen_) return true;
         return false;
+    }
+
+    bool hadIoError() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return ioError_;
+    }
+
+    bool hadUrlExpired() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return urlExpired_;
     }
 
     std::size_t read(void* dst, std::size_t bytes) {
@@ -211,11 +247,19 @@ public:
                 readPos_ += static_cast<std::int64_t>(n);
                 totalRead += n;
                 trimBehindLocked();
+                updateBufferPercentLocked();
                 spaceCv_.notify_one();
                 continue;
             }
 
             if (eof_ || ioError_) break;
+            if (isHttp_ && telemetry_.netState) {
+                const BgNetState cur = telemetry_.netState->load(std::memory_order_acquire);
+                if (cur == BgNetState::Streaming) {
+                    setNetState(BgNetState::Buffering);
+                }
+            }
+            updateBufferPercentLocked();
             dataCv_.wait_for(lock, std::chrono::milliseconds(25));
         }
         return totalRead;
@@ -292,6 +336,34 @@ private:
     }
 #endif
 
+    void setNetState(BgNetState st) {
+        if (telemetry_.netState) telemetry_.netState->store(st, std::memory_order_release);
+    }
+    void setBufferPercent(std::uint8_t pct) {
+        if (telemetry_.bufferPercent) telemetry_.bufferPercent->store(pct, std::memory_order_release);
+    }
+    void setRetryCount(std::uint8_t c) {
+        if (telemetry_.retryCount) telemetry_.retryCount->store(c, std::memory_order_release);
+    }
+    void setSpeedKBps(std::uint16_t kb) {
+        if (telemetry_.netSpeedKBps) telemetry_.netSpeedKBps->store(kb, std::memory_order_release);
+    }
+
+    void updateBufferPercentLocked() {
+        if (!isHttp_) {
+            setBufferPercent(100);
+            return;
+        }
+        if (eof_) {
+            setBufferPercent(100);
+            return;
+        }
+        const std::int64_t ahead = std::max<std::int64_t>(0, winEnd_ - readPos_);
+        constexpr std::int64_t kMaxAhead = static_cast<std::int64_t>(kRingCap - kRingKeepBehind);
+        const int pct = std::clamp<int>(static_cast<int>((ahead * 100) / kMaxAhead), 0, 100);
+        setBufferPercent(static_cast<std::uint8_t>(pct));
+    }
+
     void trimBehindLocked() {
         const std::int64_t keepFrom = std::max<std::int64_t>(0, readPos_ - static_cast<std::int64_t>(kRingKeepBehind));
         if (keepFrom > winStart_) {
@@ -308,6 +380,7 @@ private:
         seekTarget_ = target;
         seekRequested_ = true;
         activeFetchGen_.fetch_add(1, std::memory_order_acq_rel);
+        updateBufferPercentLocked();
         spaceCv_.notify_all();
         dataCv_.notify_all();
     }
@@ -365,6 +438,10 @@ private:
             winEnd_ += static_cast<std::int64_t>(chunk);
             off += chunk;
             trimBehindLocked();
+            updateBufferPercentLocked();
+            if (isHttp_ && (winEnd_ - readPos_) >= static_cast<std::int64_t>(kRingInitialWarmup)) {
+                setNetState(BgNetState::Streaming);
+            }
             dataCv_.notify_all();
         }
         return true;
@@ -459,6 +536,67 @@ private:
         std::int64_t curOffset = 0;
         int consecutiveErrors = 0;
 
+        // Optional sequential record-while-streaming disk cache (.part -> atomic commit at EOF)
+        std::FILE* cacheFp = nullptr;
+        std::string cachePartPath;
+        std::vector<char> cacheStdioBuf;
+        std::int64_t cacheWritten = 0;
+        bool cacheDisabled = !(cacheOpt_.cache && !cacheOpt_.cacheKey.empty() && cacheOpt_.cache->limitMb() > 0);
+        bool cacheCommitted = false;
+
+        auto abortCacheRecording = [&]() {
+            if (cacheFp) {
+                std::fclose(cacheFp);
+                cacheFp = nullptr;
+            }
+            if (!cachePartPath.empty() && cacheOpt_.cache) {
+                cacheOpt_.cache->abortPartFile(cachePartPath);
+            }
+            cachePartPath.clear();
+            cacheStdioBuf.clear();
+            cacheStdioBuf.shrink_to_fit();
+            cacheWritten = 0;
+            cacheDisabled = true;
+        };
+
+        auto ensureCacheOpenAtZero = [&]() {
+            if (cacheDisabled || cacheFp || cacheCommitted || curOffset != 0) return;
+            cachePartPath = cacheOpt_.cache->beginPartPath(cacheOpt_.cacheKey);
+            if (cachePartPath.empty()) {
+                cacheDisabled = true;
+                return;
+            }
+            cacheFp = std::fopen(cachePartPath.c_str(), "wb");
+            if (!cacheFp) {
+                cacheDisabled = true;
+                cachePartPath.clear();
+                return;
+            }
+            cacheStdioBuf.resize(16 * 1024);
+            std::setvbuf(cacheFp, cacheStdioBuf.data(), _IOFBF, cacheStdioBuf.size());
+            cacheWritten = 0;
+        };
+
+        auto finalizeCacheIfComplete = [&](std::int64_t expectedTotal) {
+            if (!cacheFp || cacheCommitted) return;
+            if (expectedTotal > 0 && cacheWritten == expectedTotal) {
+                std::fflush(cacheFp);
+                std::fclose(cacheFp);
+                cacheFp = nullptr;
+                cacheStdioBuf.clear();
+                cacheStdioBuf.shrink_to_fit();
+                if (cacheOpt_.cache->commitPartFile(cacheOpt_.cacheKey, cachePartPath, static_cast<std::uint64_t>(cacheWritten))) {
+                    cacheCommitted = true;
+                }
+                cachePartPath.clear();
+            } else {
+                abortCacheRecording();
+            }
+        };
+
+        auto speedWindowStart = std::chrono::steady_clock::now();
+        std::uint64_t speedWindowBytes = 0;
+
         while (!aborted()) {
             std::uint64_t myFetchGen = 0;
             {
@@ -468,7 +606,14 @@ private:
                     curOffset = seekTarget_;
                     seekRequested_ = false;
                     consecutiveErrors = 0;
+                    setRetryCount(0);
+                    if (cacheFp && curOffset != cacheWritten) {
+                        abortCacheRecording();
+                    } else if (!cacheFp && curOffset > 0) {
+                        cacheDisabled = true;
+                    }
                 } else if (eof_ || ioError_) {
+                    setSpeedKBps(0);
                     spaceCv_.wait_for(lock, std::chrono::milliseconds(60));
                     continue;
                 } else {
@@ -477,16 +622,28 @@ private:
                 myFetchGen = activeFetchGen_.load(std::memory_order_acquire);
                 if (totalSize_ >= 0 && curOffset >= totalSize_) {
                     eof_ = true;
+                    updateBufferPercentLocked();
+                    setSpeedKBps(0);
                     dataCv_.notify_all();
+                    finalizeCacheIfComplete(totalSize_);
                     continue;
                 }
+            }
+
+            if (consecutiveErrors > 0) {
+                setNetState(BgNetState::Reconnecting);
+                setRetryCount(static_cast<std::uint8_t>(std::min(consecutiveErrors, 9)));
+            } else if (curOffset == 0) {
+                setNetState(BgNetState::Connecting);
+            } else {
+                setNetState(BgNetState::Buffering);
             }
 
             // Single continuous open-ended GET (`Range: bytes=<curOffset>-`) — ZERO per-96KB reconnects!
             HttpRequest req;
             req.method = "GET";
             req.url = stream_.url;
-            req.timeoutMs = 15000;
+            req.timeoutMs = 12000;
             req.headers["Range"] = "bytes=" + std::to_string(curOffset) + "-";
             for (const auto& h : stream_.headers) {
                 req.headers[h.first] = h.second;
@@ -494,12 +651,21 @@ private:
 
             bool headerAccepted = false;
             bool receivedAny = false;
+            bool hitUrlExpired = false;
             std::int64_t expectedStreamEnd = -1;
+            std::int64_t streamCursor = curOffset;
+
+            auto isFetchAborted = [this, myFetchGen]() -> bool {
+                return closing_ || aborted() || seekRequested_ ||
+                       activeFetchGen_.load(std::memory_order_acquire) != myFetchGen;
+            };
 
             auto resp = http_->streamGetWithMeta(
                 req,
                 [&](int statusCode, std::int64_t contentLen, std::int64_t totalRangeSz) -> bool {
-                    if (closing_ || aborted() || activeFetchGen_.load(std::memory_order_acquire) != myFetchGen) {
+                    if (isFetchAborted()) return false;
+                    if (statusCode == 401 || statusCode == 403 || statusCode == 410) {
+                        hitUrlExpired = true;
                         return false;
                     }
                     if (statusCode == 206) {
@@ -512,6 +678,10 @@ private:
                             expectedStreamEnd = curOffset + contentLen;
                             if (totalSize_ < 0) totalSize_ = expectedStreamEnd;
                         }
+                        if (curOffset == 0 && !cacheDisabled) {
+                            ensureCacheOpenAtZero();
+                        }
+                        setNetState(BgNetState::Buffering);
                         return true;
                     }
                     if (statusCode == 200 && curOffset == 0) {
@@ -521,14 +691,41 @@ private:
                             totalSize_ = contentLen;
                             expectedStreamEnd = contentLen;
                         }
+                        if (!cacheDisabled) {
+                            ensureCacheOpenAtZero();
+                        }
+                        setNetState(BgNetState::Buffering);
                         return true;
                     }
                     return false;
                 },
                 [&](const std::uint8_t* data, std::size_t sz) -> bool {
-                    if (sz > 0) receivedAny = true;
+                    if (sz > 0) {
+                        receivedAny = true;
+                        speedWindowBytes += sz;
+                        const auto now = std::chrono::steady_clock::now();
+                        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - speedWindowStart).count();
+                        if (elapsedMs >= 600) {
+                            const double kbps = (static_cast<double>(speedWindowBytes) / 1024.0) /
+                                                (static_cast<double>(elapsedMs) / 1000.0);
+                            setSpeedKBps(static_cast<std::uint16_t>(std::clamp(kbps, 0.0, 65535.0)));
+                            speedWindowStart = now;
+                            speedWindowBytes = 0;
+                        }
+                        // Record raw sequential bytes to disk cache .part BEFORE ring skip trims ID3 headers
+                        if (cacheFp && streamCursor == cacheWritten) {
+                            const std::size_t wr = std::fwrite(data, 1, sz, cacheFp);
+                            if (wr == sz) {
+                                cacheWritten += static_cast<std::int64_t>(sz);
+                            } else {
+                                abortCacheRecording();
+                            }
+                        }
+                        streamCursor += static_cast<std::int64_t>(sz);
+                    }
                     return pushProducedBytes(data, sz, myFetchGen);
-                });
+                },
+                isFetchAborted);
 
             if (aborted()) break;
 
@@ -546,30 +743,57 @@ private:
                     (headerAccepted && receivedAny && totalSize_ < 0 && resp.error.empty());
 
                 if (reachedEnd) {
+                    const std::int64_t finalSz = (totalSize_ > 0) ? totalSize_ : cacheWritten;
                     eof_ = true;
+                    updateBufferPercentLocked();
+                    setSpeedKBps(0);
+                    setNetState(BgNetState::Streaming);
                     dataCv_.notify_all();
+                    finalizeCacheIfComplete(finalSz);
+                    continue;
+                }
+
+                if (hitUrlExpired) {
+                    urlExpired_ = true;
+                    ioError_ = true;
+                    setSpeedKBps(0);
+                    setNetState(BgNetState::NetError);
+                    dataCv_.notify_all();
+                    abortCacheRecording();
                     continue;
                 }
 
                 // Premature drop (Wi-Fi blip, idle pause timeout, or Switch sleep/wake): auto-resume from winEnd_!
                 if (receivedAny) {
-                    consecutiveErrors = 0;
-                    continue;
+                    consecutiveErrors = 1;
+                    setRetryCount(1);
+                    setSpeedKBps(0);
+                    setNetState(BgNetState::Reconnecting);
+                    shouldBackoff = true;
+                } else {
+                    ++consecutiveErrors;
+                    setRetryCount(static_cast<std::uint8_t>(std::min(consecutiveErrors, 9)));
+                    setSpeedKBps(0);
+                    if (consecutiveErrors > 3) {
+                        ioError_ = true;
+                        setNetState(BgNetState::NetError);
+                        dataCv_.notify_all();
+                        abortCacheRecording();
+                        continue;
+                    }
+                    setNetState(BgNetState::Reconnecting);
+                    shouldBackoff = true;
                 }
-
-                ++consecutiveErrors;
-                if (consecutiveErrors > 4) {
-                    ioError_ = true;
-                    dataCv_.notify_all();
-                    continue;
-                }
-                shouldBackoff = true;
             }
 
             if (shouldBackoff) {
                 std::unique_lock<std::mutex> lock(mutex_);
-                spaceCv_.wait_for(lock, std::chrono::milliseconds(250 * consecutiveErrors));
+                spaceCv_.wait_for(lock, std::chrono::milliseconds(300 * consecutiveErrors));
             }
+        }
+
+        if (!cacheCommitted) {
+            abortCacheRecording();
         }
     }
 
@@ -578,6 +802,8 @@ private:
     std::atomic<std::uint64_t>* genPtr_ = nullptr;
     std::uint64_t myGen_ = 0;
     std::atomic<bool>* quittingPtr_ = nullptr;
+    BgStreamCacheOptions cacheOpt_{};
+    StreamTelemetry telemetry_{};
     bool isHttp_ = false;
 
     mutable std::mutex mutex_;
@@ -590,6 +816,7 @@ private:
     std::int64_t totalSize_ = -1;
     bool eof_ = false;
     bool ioError_ = false;
+    bool urlExpired_ = false;
     bool closing_ = false;
     bool seekRequested_ = false;
     std::int64_t seekTarget_ = 0;
@@ -727,10 +954,17 @@ struct ActiveDecoder {
         std::atomic<std::uint64_t>* genPtr,
         std::uint64_t myGen,
         std::atomic<bool>* quittingPtr,
-        std::string& errOut) {
+        BgStreamCacheOptions cacheOpt,
+        StreamTelemetry telemetry,
+        std::string& errOut,
+        bool& urlExpiredOut) {
         close();
-        if (!stream.open(info, http, genPtr, myGen, quittingPtr)) {
-            errOut = stream.isHttp() ? "在线音频流连接失败" : "无法打开本地音频文件";
+        urlExpiredOut = false;
+        if (!stream.open(info, http, genPtr, myGen, quittingPtr, std::move(cacheOpt), telemetry)) {
+            urlExpiredOut = stream.hadUrlExpired();
+            errOut = urlExpiredOut
+                ? "音频直链已过期"
+                : (stream.isHttp() ? "在线音频流连接超时或失败" : "无法打开本地音频文件");
             return false;
         }
 
@@ -1048,7 +1282,11 @@ void BgAudioEngine::shutdown() {
 #endif
 }
 
-void BgAudioEngine::playStream(const StreamInfo& stream, double knownDurationSec, double startPosSec) {
+void BgAudioEngine::playStream(
+    const StreamInfo& stream,
+    double knownDurationSec,
+    double startPosSec,
+    BgStreamCacheOptions cacheOpt) {
     const double clampedStart = std::max(0.0, startPosSec);
     generation_.fetch_add(1, std::memory_order_acq_rel);
     {
@@ -1056,6 +1294,7 @@ void BgAudioEngine::playStream(const StreamInfo& stream, double knownDurationSec
         pendingStream_ = stream;
         pendingDuration_ = knownDurationSec;
         pendingStartPos_ = clampedStart;
+        pendingCacheOpt_ = std::move(cacheOpt);
         hasPendingOpen_ = true;
         hasPendingStop_ = false;
         hasPendingSeek_ = false;
@@ -1065,6 +1304,9 @@ void BgAudioEngine::playStream(const StreamInfo& stream, double knownDurationSec
     if (knownDurationSec > 0.0) {
         durationSec_.store(knownDurationSec, std::memory_order_release);
     }
+    bufferPercent_.store(0, std::memory_order_release);
+    retryCount_.store(0, std::memory_order_release);
+    netSpeedKBps_.store(0, std::memory_order_release);
     state_.store(BgPlayState::Loading, std::memory_order_release);
     cmdCv_.notify_all();
 }
@@ -1079,7 +1321,30 @@ void BgAudioEngine::stop() {
     }
     paused_.store(false, std::memory_order_release);
     positionSec_.store(0.0, std::memory_order_release);
+    netState_.store(BgNetState::Idle, std::memory_order_release);
+    bufferPercent_.store(0, std::memory_order_release);
+    retryCount_.store(0, std::memory_order_release);
+    netSpeedKBps_.store(0, std::memory_order_release);
     state_.store(BgPlayState::Idle, std::memory_order_release);
+    cmdCv_.notify_all();
+}
+
+void BgAudioEngine::markError(const std::string& errMsg) {
+    generation_.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lock(cmdMutex_);
+        hasPendingStop_ = true;
+        hasPendingOpen_ = false;
+        hasPendingSeek_ = false;
+    }
+    {
+        std::lock_guard<std::mutex> el(errMutex_);
+        lastError_ = errMsg;
+    }
+    paused_.store(false, std::memory_order_release);
+    netState_.store(BgNetState::NetError, std::memory_order_release);
+    netSpeedKBps_.store(0, std::memory_order_release);
+    state_.store(BgPlayState::Error, std::memory_order_release);
     cmdCv_.notify_all();
 }
 
@@ -1129,6 +1394,11 @@ AudioBands BgAudioEngine::latestBands() const {
 void BgAudioEngine::setOnTrackEnded(std::function<void()> cb) {
     std::lock_guard<std::mutex> lock(cbMutex_);
     onTrackEnded_ = std::move(cb);
+}
+
+void BgAudioEngine::setOnStreamNeedRecover(std::function<void(double resumePosSec, bool urlExpired)> cb) {
+    std::lock_guard<std::mutex> lock(cbMutex_);
+    onStreamNeedRecover_ = std::move(cb);
 }
 
 void BgAudioEngine::pollGameVolume(bool force) {
@@ -1270,6 +1540,7 @@ void BgAudioEngine::playbackThreadMain() {
         StreamInfo openInfo;
         double openDur = 0.0;
         double openStartPos = 0.0;
+        BgStreamCacheOptions openCacheOpt{};
         double seekTarget = 0.0;
 
         {
@@ -1288,6 +1559,7 @@ void BgAudioEngine::playbackThreadMain() {
                 openInfo = pendingStream_;
                 openDur = pendingDuration_;
                 openStartPos = pendingStartPos_;
+                openCacheOpt = pendingCacheOpt_;
                 hasPendingOpen_ = false;
             }
             if (hasPendingSeek_) {
@@ -1306,7 +1578,9 @@ void BgAudioEngine::playbackThreadMain() {
                 std::lock_guard<std::mutex> bl(bandsMutex_);
                 bands_ = AudioBands{};
             }
-            state_.store(BgPlayState::Idle, std::memory_order_release);
+            if (state_.load(std::memory_order_acquire) != BgPlayState::Error) {
+                state_.store(BgPlayState::Idle, std::memory_order_release);
+            }
             continue;
         }
 
@@ -1315,10 +1589,12 @@ void BgAudioEngine::playbackThreadMain() {
             flushAudOut();
 #endif
             const std::uint64_t myGen = generation_.load(std::memory_order_acquire);
+            StreamTelemetry tel{&netState_, &bufferPercent_, &retryCount_, &netSpeedKBps_};
             std::string err;
+            bool urlExpired = false;
             bool opened = false;
             try {
-                opened = decoder->open(openInfo, openDur, http_, &generation_, myGen, &quitting_, err);
+                opened = decoder->open(openInfo, openDur, http_, &generation_, myGen, &quitting_, openCacheOpt, tel, err, urlExpired);
             } catch (const std::exception& e) {
                 logAudioDiag("open", e.what());
                 decoder->close();
@@ -1349,7 +1625,18 @@ void BgAudioEngine::playbackThreadMain() {
                         std::lock_guard<std::mutex> el(errMutex_);
                         lastError_ = err;
                     }
+                    netState_.store(BgNetState::NetError, std::memory_order_release);
+                    netSpeedKBps_.store(0, std::memory_order_release);
                     state_.store(BgPlayState::Error, std::memory_order_release);
+                    const bool isHttpUrl = (openInfo.url.rfind("http://", 0) == 0 || openInfo.url.rfind("https://", 0) == 0);
+                    if (isHttpUrl) {
+                        std::function<void(double, bool)> rcb;
+                        {
+                            std::lock_guard<std::mutex> cl(cbMutex_);
+                            rcb = onStreamNeedRecover_;
+                        }
+                        if (rcb) rcb(openStartPos, urlExpired);
+                    }
                 }
             }
             continue;
@@ -1393,15 +1680,37 @@ void BgAudioEngine::playbackThreadMain() {
         }
         if (got == 0) {
             const bool interrupted = decoder->stream.aborted();
+            const bool hadIoErr = decoder->stream.hadIoError();
+            const bool urlExp = decoder->stream.hadUrlExpired();
+            const bool wasHttp = decoder->stream.isHttp();
+            const double curPos = positionSec_.load(std::memory_order_acquire);
+            const double totalDur = durationSec_.load(std::memory_order_acquire);
+            const bool prematureHttpEnd = wasHttp && totalDur > 12.0 && curPos > 1.0 && (curPos < totalDur - 4.0);
             decoder->close();
             if (!interrupted && !quitting_.load(std::memory_order_acquire)) {
-                state_.store(BgPlayState::Idle, std::memory_order_release);
-                std::function<void()> cb;
-                {
-                    std::lock_guard<std::mutex> cl(cbMutex_);
-                    cb = onTrackEnded_;
+                if (hadIoErr || urlExp || prematureHttpEnd) {
+                    {
+                        std::lock_guard<std::mutex> el(errMutex_);
+                        lastError_ = urlExp ? "音频直链已过期，正在刷新" : "网络连接中断，尝试断点续播";
+                    }
+                    netState_.store(BgNetState::NetError, std::memory_order_release);
+                    netSpeedKBps_.store(0, std::memory_order_release);
+                    state_.store(BgPlayState::Error, std::memory_order_release);
+                    std::function<void(double, bool)> rcb;
+                    {
+                        std::lock_guard<std::mutex> cl(cbMutex_);
+                        rcb = onStreamNeedRecover_;
+                    }
+                    if (rcb) rcb(curPos, urlExp);
+                } else {
+                    state_.store(BgPlayState::Idle, std::memory_order_release);
+                    std::function<void()> cb;
+                    {
+                        std::lock_guard<std::mutex> cl(cbMutex_);
+                        cb = onTrackEnded_;
+                    }
+                    if (cb) cb();
                 }
-                if (cb) cb();
             }
             continue;
         }

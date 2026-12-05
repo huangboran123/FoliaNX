@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,8 +13,10 @@
 
 #if defined(__SWITCH__)
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -206,19 +209,22 @@ HttpResponse SwitchNativeHttpClient::streamGet(
 HttpResponse SwitchNativeHttpClient::streamGetWithMeta(
     const HttpRequest& request,
     std::function<bool(int statusCode, std::int64_t contentLength, std::int64_t totalRangeSize)> onHeaders,
-    std::function<bool(const std::uint8_t* data, std::size_t size)> onChunk) {
-    return execute(request, std::move(onHeaders), std::move(onChunk));
+    std::function<bool(const std::uint8_t* data, std::size_t size)> onChunk,
+    std::function<bool()> isAborted) {
+    return execute(request, std::move(onHeaders), std::move(onChunk), std::move(isAborted));
 }
 
 HttpResponse SwitchNativeHttpClient::execute(
     const HttpRequest& request,
     std::function<bool(int statusCode, std::int64_t contentLength, std::int64_t totalRangeSize)> onHeaders,
-    std::function<bool(const std::uint8_t* data, std::size_t size)> onChunk) {
+    std::function<bool(const std::uint8_t* data, std::size_t size)> onChunk,
+    std::function<bool()> isAborted) {
     HttpResponse resp;
 #if !defined(__SWITCH__)
     (void)request;
     (void)onHeaders;
     (void)onChunk;
+    (void)isAborted;
     resp.error = "SwitchNativeHttpClient 仅支持 Switch 环境";
     return resp;
 #else
@@ -227,6 +233,19 @@ HttpResponse SwitchNativeHttpClient::execute(
         return resp;
     }
 
+    auto shouldAbort = [&]() -> bool {
+        return isAborted && isAborted();
+    };
+
+    // Horizon OS nn::ssl (module 123) non-blocking error codes:
+    // 204 = PR_WOULD_BLOCK_ERROR, 205 = PR_IO_TIMEOUT_ERROR.
+    auto isSslWouldBlock = [](Result rc) -> bool {
+        return R_MODULE(rc) == 123 && (R_DESCRIPTION(rc) == 204 || R_DESCRIPTION(rc) == 205);
+    };
+
+    const int ioTimeoutMs = std::clamp(request.timeoutMs > 0 ? request.timeoutMs : 12000, 3000, 30000);
+    constexpr int kPollSliceMs = 250;
+
     try {
     std::string currentUrl = request.url;
     std::string currentMethod = request.method.empty() ? "GET" : request.method;
@@ -234,6 +253,10 @@ HttpResponse SwitchNativeHttpClient::execute(
 
     constexpr int kMaxRedirects = 6;
     for (int hop = 0; hop <= kMaxRedirects; ++hop) {
+        if (shouldAbort()) {
+            resp.error = "请求已取消";
+            return resp;
+        }
         resp = HttpResponse{};
         const ParsedUrl pu = parseUrl(currentUrl);
         if (!pu.valid) {
@@ -245,7 +268,7 @@ HttpResponse SwitchNativeHttpClient::execute(
             return resp;
         }
 
-        // 1. DNS resolve & TCP connect
+        // 1. DNS resolve & non-blocking abortable TCP connect
         struct addrinfo hints{};
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
@@ -256,31 +279,75 @@ HttpResponse SwitchNativeHttpClient::execute(
         }
 
         int sock = -1;
+        bool abortedDuringConnect = false;
         for (struct addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+            if (shouldAbort()) {
+                abortedDuringConnect = true;
+                break;
+            }
             int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
             if (fd < 0) continue;
 
-            const int timeoutSec = std::max(2, (request.timeoutMs + 999) / 1000);
-            struct timeval tv{};
-            tv.tv_sec = timeoutSec;
-            tv.tv_usec = 0;
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            const int flags = ::fcntl(fd, F_GETFL, 0);
+            if (flags >= 0) {
+                ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+            }
 
-            if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+            const int cRc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
+            if (cRc == 0) {
                 sock = fd;
                 break;
             }
+            if (errno == EINPROGRESS || errno == EWOULDBLOCK) {
+                const auto connStart = std::chrono::steady_clock::now();
+                const int connLimitMs = std::min(ioTimeoutMs, 10000);
+                bool connected = false;
+                for (;;) {
+                    if (shouldAbort()) {
+                        abortedDuringConnect = true;
+                        break;
+                    }
+                    const int elapsedMs = static_cast<int>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - connStart).count());
+                    if (elapsedMs >= connLimitMs) break;
+
+                    struct pollfd pfd{};
+                    pfd.fd = fd;
+                    pfd.events = POLLOUT;
+                    const int slice = std::min(kPollSliceMs, connLimitMs - elapsedMs);
+                    const int pr = ::poll(&pfd, 1, slice);
+                    if (pr > 0) {
+                        int soErr = 0;
+                        socklen_t soLen = sizeof(soErr);
+                        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0) {
+                            connected = true;
+                        }
+                        break;
+                    }
+                    if (pr < 0 && errno != EINTR) break;
+                }
+                if (connected) {
+                    sock = fd;
+                    break;
+                }
+            }
             ::close(fd);
+            if (abortedDuringConnect) break;
         }
         freeaddrinfo(res);
 
+        if (abortedDuringConnect) {
+            resp.error = "请求已取消";
+            return resp;
+        }
         if (sock < 0) {
-            resp.error = "TCP 连接失败";
+            resp.error = "TCP 连接超时或失败";
             return resp;
         }
 
-        // 2. Optional Horizon OS system SSL handshake (zero in-process TLS memory!)
+        // 2. Optional Horizon OS system SSL handshake (NonBlocking + sslConnectionPoll so it NEVER
+        //    blocks for Horizon's 5-minute SslIoMode_Blocking default!)
         bool useSsl = pu.https;
         SslConnection sslConn{};
         bool sslConnOpen = false;
@@ -314,7 +381,7 @@ HttpResponse SwitchNativeHttpClient::execute(
             sslConnectionSetOption(&sslConn, SslOptionType_DoNotCloseSocket, true);
             sslConnectionSetOption(&sslConn, SslOptionType_SkipDefaultVerify, true);
             sslConnectionSetVerifyOption(&sslConn, 0);
-            sslConnectionSetIoMode(&sslConn, SslIoMode_Blocking);
+            sslConnectionSetIoMode(&sslConn, SslIoMode_NonBlocking);
             sslConnectionSetHostName(&sslConn, pu.host.c_str(), static_cast<u32>(pu.host.size()));
 
             int outFd = socketSslConnectionSetSocketDescriptor(&sslConn, ownedSock);
@@ -324,41 +391,182 @@ HttpResponse SwitchNativeHttpClient::execute(
                 return resp;
             }
 
-            u32 outSize = 0, totalCerts = 0;
-            Result rc = sslConnectionDoHandshake(&sslConn, &outSize, &totalCerts, nullptr, 0);
-            if (R_FAILED(rc)) {
+            const auto hsStart = std::chrono::steady_clock::now();
+            const int hsLimitMs = std::min(ioTimeoutMs, 12000);
+            bool hsOk = false;
+            bool hsAborted = false;
+            for (;;) {
+                if (shouldAbort()) {
+                    hsAborted = true;
+                    break;
+                }
+                u32 outSize = 0, totalCerts = 0;
+                Result rc = sslConnectionDoHandshake(&sslConn, &outSize, &totalCerts, nullptr, 0);
+                if (R_SUCCEEDED(rc)) {
+                    hsOk = true;
+                    break;
+                }
+                if (!isSslWouldBlock(rc)) {
+                    break;
+                }
+                const int elapsedMs = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - hsStart).count());
+                if (elapsedMs >= hsLimitMs) break;
+
+                u32 outEvt = 0;
+                const u32 slice = static_cast<u32>(std::min(kPollSliceMs, hsLimitMs - elapsedMs));
+                const auto pStart = std::chrono::steady_clock::now();
+                Result prc = sslConnectionPoll(
+                    &sslConn,
+                    SslPollEvent_Read | SslPollEvent_Write | SslPollEvent_Except,
+                    &outEvt,
+                    slice);
+                if (R_SUCCEEDED(prc) && (outEvt & SslPollEvent_Except)) {
+                    break;
+                }
+                if (outEvt == 0) {
+                    const auto pDur = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - pStart).count();
+                    if (pDur < 10) {
+                        svcSleepThread(15'000'000ULL);
+                    }
+                }
+            }
+            if (!hsOk) {
                 closeTransport();
-                resp.error = "SSL 握手失败";
+                resp.error = hsAborted ? "请求已取消" : "SSL 握手超时或失败";
                 return resp;
             }
         }
 
         auto writeAll = [&](const char* data, std::size_t len) -> bool {
             std::size_t sent = 0;
+            auto stallStart = std::chrono::steady_clock::now();
             while (sent < len) {
+                if (shouldAbort()) return false;
                 const std::size_t chunk = std::min<std::size_t>(len - sent, 16384);
                 if (useSsl) {
                     u32 wrote = 0;
                     Result rc = sslConnectionWrite(&sslConn, data + sent, static_cast<u32>(chunk), &wrote);
-                    if (R_FAILED(rc) || wrote == 0) return false;
-                    sent += wrote;
+                    if (R_SUCCEEDED(rc)) {
+                        if (wrote == 0) return false;
+                        sent += wrote;
+                        stallStart = std::chrono::steady_clock::now();
+                        continue;
+                    }
+                    if (!isSslWouldBlock(rc)) return false;
+                    const int elapsedMs = static_cast<int>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - stallStart).count());
+                    if (elapsedMs >= ioTimeoutMs) return false;
+                    u32 outEvt = 0;
+                    const u32 slice = static_cast<u32>(std::min(kPollSliceMs, ioTimeoutMs - elapsedMs));
+                    const auto pStart = std::chrono::steady_clock::now();
+                    Result prc = sslConnectionPoll(&sslConn, SslPollEvent_Write | SslPollEvent_Except, &outEvt, slice);
+                    if (R_SUCCEEDED(prc) && (outEvt & SslPollEvent_Except)) return false;
+                    if (outEvt == 0 && std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - pStart).count() < 10) {
+                        svcSleepThread(15'000'000ULL);
+                    }
                 } else {
                     ssize_t n = ::send(ownedSock, data + sent, chunk, 0);
-                    if (n <= 0) return false;
-                    sent += static_cast<std::size_t>(n);
+                    if (n > 0) {
+                        sent += static_cast<std::size_t>(n);
+                        stallStart = std::chrono::steady_clock::now();
+                        continue;
+                    }
+                    if (n == 0) return false;
+                    if (errno == EINTR) continue;
+                    if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+                    const int elapsedMs = static_cast<int>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - stallStart).count());
+                    if (elapsedMs >= ioTimeoutMs) return false;
+                    struct pollfd pfd{};
+                    pfd.fd = ownedSock;
+                    pfd.events = POLLOUT;
+                    const int slice = std::min(kPollSliceMs, ioTimeoutMs - elapsedMs);
+                    const int pr = ::poll(&pfd, 1, slice);
+                    if (pr < 0 && errno != EINTR) return false;
+                    if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
                 }
             }
             return true;
         };
 
+        // Returns: >0 bytes read, 0 clean EOF, -1 timeout or I/O error, -2 caller aborted.
+        bool readTimedOutOrFailed = false;
+        bool readAborted = false;
         auto readSome = [&](char* buf, std::size_t maxLen) -> ssize_t {
-            if (useSsl) {
-                u32 got = 0;
-                Result rc = sslConnectionRead(&sslConn, buf, static_cast<u32>(maxLen), &got);
-                if (R_FAILED(rc)) return -1;
-                return static_cast<ssize_t>(got);
+            const auto stallStart = std::chrono::steady_clock::now();
+            for (;;) {
+                if (shouldAbort()) {
+                    readAborted = true;
+                    return -2;
+                }
+                if (useSsl) {
+                    u32 got = 0;
+                    Result rc = sslConnectionRead(&sslConn, buf, static_cast<u32>(maxLen), &got);
+                    if (R_SUCCEEDED(rc)) {
+                        return static_cast<ssize_t>(got);
+                    }
+                    if (!isSslWouldBlock(rc)) {
+                        readTimedOutOrFailed = true;
+                        return -1;
+                    }
+                    const int elapsedMs = static_cast<int>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - stallStart).count());
+                    if (elapsedMs >= ioTimeoutMs) {
+                        readTimedOutOrFailed = true;
+                        return -1;
+                    }
+                    u32 outEvt = 0;
+                    const u32 slice = static_cast<u32>(std::min(kPollSliceMs, ioTimeoutMs - elapsedMs));
+                    const auto pStart = std::chrono::steady_clock::now();
+                    Result prc = sslConnectionPoll(&sslConn, SslPollEvent_Read | SslPollEvent_Except, &outEvt, slice);
+                    if (R_SUCCEEDED(prc) && (outEvt & SslPollEvent_Except)) {
+                        readTimedOutOrFailed = true;
+                        return -1;
+                    }
+                    if (outEvt == 0) {
+                        const auto pDur = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - pStart).count();
+                        if (pDur < 10) {
+                            svcSleepThread(15'000'000ULL);
+                        }
+                    }
+                } else {
+                    ssize_t n = ::recv(ownedSock, buf, maxLen, 0);
+                    if (n >= 0) return n;
+                    if (errno == EINTR) continue;
+                    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                        readTimedOutOrFailed = true;
+                        return -1;
+                    }
+                    const int elapsedMs = static_cast<int>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - stallStart).count());
+                    if (elapsedMs >= ioTimeoutMs) {
+                        readTimedOutOrFailed = true;
+                        return -1;
+                    }
+                    struct pollfd pfd{};
+                    pfd.fd = ownedSock;
+                    pfd.events = POLLIN;
+                    const int slice = std::min(kPollSliceMs, ioTimeoutMs - elapsedMs);
+                    const int pr = ::poll(&pfd, 1, slice);
+                    if (pr < 0 && errno != EINTR) {
+                        readTimedOutOrFailed = true;
+                        return -1;
+                    }
+                    if (pr > 0 && (pfd.revents & (POLLERR | POLLNVAL))) {
+                        readTimedOutOrFailed = true;
+                        return -1;
+                    }
+                }
             }
-            return ::recv(ownedSock, buf, maxLen, 0);
         };
 
         // 3. Serialize HTTP/1.1 request
@@ -419,7 +627,7 @@ HttpResponse SwitchNativeHttpClient::execute(
         }
         if (hdrEnd == std::string::npos) {
             closeTransport();
-            resp.error = "HTTP 响应头不完整";
+            resp.error = readAborted ? "请求已取消" : "HTTP 响应头超时或不完整";
             return resp;
         }
 
@@ -592,6 +800,9 @@ HttpResponse SwitchNativeHttpClient::execute(
         }
 
         closeTransport();
+        if (readTimedOutOrFailed && !aborted && !readAborted && resp.error.empty()) {
+            resp.error = "网络读取超时或连接中断";
+        }
         return resp;
     }
 
