@@ -1,7 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
 project(FoliaNXSwitch LANGUAGES C CXX)
 
-set(FOLIANX_VERSION "0.1.2")
+set(FOLIANX_APP_NAME "浮叶音乐")
+set(FOLIANX_AUTHOR "huangboran")
+set(FOLIANX_VERSION "v0.1.3")
 set(FOLIANX_BOREALIS_DIR "" CACHE PATH "Pinned xfangfang/borealis checkout")
 set(MEDIA_PORTLIBS "$ENV{DEVKITPRO}/portlibs/switch" CACHE PATH "Switch FFmpeg/mbedTLS/FreeType/Mesa portlibs")
 set(GLFW_PORTLIBS "$ENV{DEVKITPRO}/portlibs/switch" CACHE PATH "Switch glfw3 portlibs")
@@ -61,6 +63,8 @@ set(APP_SOURCES
     "${ROOT}/app/source/switch_init.c"
     "${ROOT}/app/source/audio_engine.cpp"
     "${ROOT}/app/source/fluid_renderer.cpp"
+    "${ROOT}/app/source/stage_gl_effects.cpp"
+    "${ROOT}/app/source/lyric_choreography.cpp"
     "${ROOT}/app/source/lyric_stage_view.cpp"
     "${ROOT}/app/source/unified_panel_view.cpp"
     "${ROOT}/app/source/folia_home_view.cpp"
@@ -138,7 +142,7 @@ endif()
 
 add_custom_command(OUTPUT "${NRO}"
     ${ROMFS_CMDS}
-    COMMAND "${DKP}/tools/bin/nacptool" --create "FoliaNX" "FoliaNX" "${FOLIANX_VERSION}" "${NACP}"
+    COMMAND "${DKP}/tools/bin/nacptool" --create "${FOLIANX_APP_NAME}" "${FOLIANX_AUTHOR}" "${FOLIANX_VERSION}" "${NACP}"
     COMMAND "${DKP}/tools/bin/elf2nro" "$<TARGET_FILE:folianx>" "${NRO}" "--icon=${ICON}" "--nacp=${NACP}" "--romfsdir=${ROMFS}"
     DEPENDS folianx "${ICON}"
     VERBATIM

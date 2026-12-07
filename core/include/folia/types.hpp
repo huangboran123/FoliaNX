@@ -211,17 +211,19 @@ struct ThemePalette {
     bool isDaylight = false;
 };
 
-// Folia signature visualizer styles faithfully ported from chthollyphile/folia-major
+// Folia signature visualizer styles aligned 1:1 with chthollyphile/folia-major
+// (Classic keeps our signature left-cover + right-scrolling layout as requested;
+//  all other modes align with upstream folia-major naming and visual identity.)
 enum class VisualizerStyle {
-    Classic = 0, // 经典：左侧封面频谱 + 右侧弹簧逐字扫光
-    Fume    = 1, // 浮名：建筑线框 + 背景词墙 + 相机追踪大衬线 + 金色印章
-    Lumiere = 2, // 流光：几何浮影 + 波浪动态字形 + 逐字暖金光晕绽放
-    Partita = 3, // 云阶：交错分段乐章 + 十字建筑引导线 + 焦点放大辉光
-    Cadenza = 4, // 华彩：二维星丛散落字形 + 暖金圆环光晕
-    Pendolo = 5, // 摆轮：全机械制表齿轮游丝表盘 + 放射弧形歌词轮盘
-    Tilt    = 6, // 倾城：斜体亮蓝错落律动大字 + 极简双层排版
-    Cappella= 7, // 清唱：左右交替聊天气泡 + 头像 + 逐字打字显现
-    Count   = 8,
+    Classic  = 0, // 经典：左侧封面频谱 + 右侧弹簧逐字扫光
+    Fume     = 1, // 浮名：整首杂志排版 + 弹簧相机运镜 + 金色印章落印 + 建筑线框
+    Lumiere  = 2, // 绘光：多束体积光 × FBM 丁达尔烟雾着色器 + 10套光学灯架 + 星雨/星爆 + 真Bloom
+    Partita  = 3, // 云阶：CJK 语义分栏 + GlowWord 三态弹簧/副歌涟漪 + L型建筑引导线
+    Cadenza  = 4, // 心象：碰撞避让碎片星丛 + 30%/70% 精确发光包络 + 10Hz 脉冲 + 轨道环
+    Pendolo  = 5, // 时计：全机械制表齿轮游丝 + 欠阻尼顿挫 + 逐字扫光 + 实时鼓点「仿真鼓面」
+    Tilt     = 6, // 倾诉：1~4行概率排版 + 真斜体错落律动大字 + 字符脉冲高亮
+    Cappella = 7, // 群唱：多角色卡通头像 + 反应贴纸 + 弹性聊天气泡 + 逐字打字显现
+    Count    = 8,
 };
 
 constexpr int kVisualizerStyleCount = static_cast<int>(VisualizerStyle::Count);
@@ -230,36 +232,38 @@ inline const char* visualizerStyleName(VisualizerStyle style) {
     switch (style) {
         case VisualizerStyle::Classic:  return "经典 · Classic";
         case VisualizerStyle::Fume:     return "浮名 · Fume";
-        case VisualizerStyle::Lumiere:  return "流光 · Lumiere";
+        case VisualizerStyle::Lumiere:  return "绘光 · Lumiere";
         case VisualizerStyle::Partita:  return "云阶 · Partita";
-        case VisualizerStyle::Cadenza:  return "华彩 · Cadenza";
-        case VisualizerStyle::Pendolo:  return "摆轮 · Pendolo";
-        case VisualizerStyle::Tilt:     return "倾城 · Tilt";
-        case VisualizerStyle::Cappella: return "清唱 · Cappella";
+        case VisualizerStyle::Cadenza:  return "心象 · Cadenza";
+        case VisualizerStyle::Pendolo:  return "时计 · Pendolo";
+        case VisualizerStyle::Tilt:     return "倾诉 · Tilt";
+        case VisualizerStyle::Cappella: return "群唱 · Cappella";
         case VisualizerStyle::Count:    break;
     }
     return "经典 · Classic";
 }
 
 enum class BackgroundStyle {
-    Fluid  = 0, // 流体多色球渐变
-    Latent = 1, // 几何浮影（Folia 默认背景）
-    Monet  = 2, // 莫奈柔雾漂移
-    Sora   = 3, // 星空夜幕
-    Count  = 4,
+    Fluid  = 0, // 通用：封面软焦流体 + 几何漂移 (upstream common)
+    Latent = 1, // 隐现：MeshGradient 流带 + Dithering 颗粒 + 拍点脉动 (upstream latent)
+    Monet  = 2, // 莫奈：封面油画水洗 + 竖向画布纹理 + 缓慢缩放漂移 (upstream monet)
+    Nomand = 3, // 漫游：纹理玻璃 + 半调网点 + 径向色散 + 纸张纤维 (upstream nomand)
+    Sora   = 4, // 空：深空天幕 + GPU 多层闪烁星空粒子 (upstream sora)
+    Count  = 5,
 };
 
 constexpr int kBackgroundStyleCount = static_cast<int>(BackgroundStyle::Count);
 
 inline const char* backgroundStyleName(BackgroundStyle style) {
     switch (style) {
-        case BackgroundStyle::Fluid:  return "Fluid 流体";
-        case BackgroundStyle::Latent: return "Latent 几何浮影";
-        case BackgroundStyle::Monet:  return "Monet 莫奈柔雾";
-        case BackgroundStyle::Sora:   return "Sora 星空夜幕";
+        case BackgroundStyle::Fluid:  return "通用 · Common";
+        case BackgroundStyle::Latent: return "隐现 · Latent";
+        case BackgroundStyle::Monet:  return "莫奈 · Monet";
+        case BackgroundStyle::Nomand: return "漫游 · Nomand";
+        case BackgroundStyle::Sora:   return "空 · Sora";
         case BackgroundStyle::Count:  break;
     }
-    return "Fluid 流体";
+    return "通用 · Common";
 }
 
 // Folia UnifiedPanel tabs (matching src/components/UnifiedPanel.tsx)
@@ -300,10 +304,16 @@ enum class OnlineSubTab {
 struct AudioBands {
     static constexpr std::size_t kSpectrumBins = 32;
     std::array<float, kSpectrumBins> bins{};
-    float bass = 0.0f;       // [0..1] 20-250 Hz
-    float mid = 0.0f;        // [0..1] 250-2000 Hz
-    float treble = 0.0f;     // [0..1] 2000-16000 Hz
-    float peakPower = 0.0f;  // [0..1] overall smoothed amplitude
+    float bass = 0.0f;           // [0..1] 20-250 Hz
+    float mid = 0.0f;            // [0..1] 250-2000 Hz
+    float treble = 0.0f;         // [0..1] 2000-16000 Hz
+    float peakPower = 0.0f;      // [0..1] overall smoothed amplitude
+    float kickEnergy = 0.0f;     // [0..1] real-time kick drum transient envelope
+    float snareEnergy = 0.0f;    // [0..1] real-time snare crack transient envelope
+    float hihatEnergy = 0.0f;    // [0..1] real-time hi-hat shimmer transient envelope
+    float beatImpact = 0.0f;     // [0..1] real-time musical beat punch envelope
+    float downbeatImpact = 0.0f; // [0..1] strong bar-1 downbeat accent envelope
+    std::uint32_t beatCount = 0; // monotonic detected beat index
 };
 
 struct DspParams {

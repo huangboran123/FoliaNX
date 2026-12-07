@@ -213,6 +213,7 @@ void AudioDspEngine::resetState() {
     wowWriteIdx_ = 0;
     fftRing_.fill(0.0f);
     fftPos_ = 0;
+    beatTracker_.reset();
     std::lock_guard<std::mutex> lock(bandsMutex_);
     bands_ = AudioBands{};
 }
@@ -224,7 +225,7 @@ void AudioDspEngine::updateEqCoefficients(const DspParams& p) {
     }
 }
 
-void AudioDspEngine::runFftAnalysis() {
+void AudioDspEngine::runFftAnalysis(std::size_t processedFrames) {
     std::vector<std::complex<float>> spectrum(kFftSize);
     for (std::size_t i = 0; i < kFftSize; ++i) {
         std::size_t idx = (fftPos_ + i) % kFftSize;
@@ -261,6 +262,18 @@ void AudioDspEngine::runFftAnalysis() {
     const float treble = trebleCnt > 0 ? trebleSum / static_cast<float>(trebleCnt) : 0.0f;
     const float power = std::clamp(bass * 0.5f + mid * 0.35f + treble * 0.15f, 0.0f, 1.0f);
 
+    // Real-time drum spectral-flux tracking (48kHz / 256pt -> ~187.5 Hz/bin)
+    // Bin 1: sub-bass kick body, Bins 2-8: snare crack, Bins 24-75: hi-hat shimmer
+    const float subKick = std::clamp(std::log1p((std::abs(spectrum[1]) + std::abs(spectrum[2]) * 0.45f) * 0.55f) / 3.2f, 0.0f, 1.0f);
+    float snareMag = 0.0f;
+    for (std::size_t k = 2; k <= 9; ++k) snareMag += std::abs(spectrum[k]);
+    const float snareRaw = std::clamp(std::log1p((snareMag / 8.0f) * 0.65f) / 3.1f, 0.0f, 1.0f);
+    float hhMag = 0.0f;
+    for (std::size_t k = 24; k <= 76 && k < half; ++k) hhMag += std::abs(spectrum[k]);
+    const float hhRaw = std::clamp(std::log1p((hhMag / 53.0f) * 0.90f) / 2.8f, 0.0f, 1.0f);
+    const float dtSec = static_cast<float>(processedFrames) / static_cast<float>(kSampleRate);
+    const auto beat = beatTracker_.update(subKick, snareRaw, hhRaw, dtSec);
+
     std::lock_guard<std::mutex> lock(bandsMutex_);
     for (std::size_t b = 0; b < AudioBands::kSpectrumBins; ++b) {
         float prev = bands_.bins[b];
@@ -270,6 +283,12 @@ void AudioDspEngine::runFftAnalysis() {
     bands_.mid = bands_.mid * 0.72f + mid * 0.28f;
     bands_.treble = bands_.treble * 0.75f + treble * 0.25f;
     bands_.peakPower = bands_.peakPower * 0.70f + power * 0.30f;
+    bands_.kickEnergy = beat.kick;
+    bands_.snareEnergy = beat.snare;
+    bands_.hihatEnergy = beat.hihat;
+    bands_.beatImpact = beat.beatImpact;
+    bands_.downbeatImpact = beat.downbeatImpact;
+    bands_.beatCount = beat.beatCount;
 }
 
 void AudioDspEngine::processAndConvertToInt16(float* stereoFrames, std::int16_t* outInt16, std::size_t frameCount) {
@@ -358,7 +377,7 @@ void AudioDspEngine::processAndConvertToInt16(float* stereoFrames, std::int16_t*
     }
 
     if (frameCount >= 64) {
-        runFftAnalysis();
+        runFftAnalysis(frameCount);
     }
 }
 

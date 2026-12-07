@@ -1,5 +1,6 @@
 #pragma once
 
+#include "folia/beat_tracker.hpp"
 #include "folia/types.hpp"
 
 #include <array>
@@ -83,7 +84,7 @@ private:
     };
 
     void updateEqCoefficients(const DspParams& p);
-    void runFftAnalysis();
+    void runFftAnalysis(std::size_t processedFrames);
 
     mutable std::mutex paramMutex_;
     DspParams params_;
@@ -109,6 +110,7 @@ private:
     std::array<float, kFftSize> fftRing_{};
     std::array<float, kFftSize> hannWindow_{};
     std::size_t fftPos_ = 0;
+    BeatFluxTracker beatTracker_;
     mutable std::mutex bandsMutex_;
     AudioBands bands_{};
 };

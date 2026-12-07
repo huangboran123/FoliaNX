@@ -27,7 +27,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
         return 1;
     }
 
-    brls::Application::createWindow("FoliaNX");
+    brls::Application::createWindow("浮叶音乐");
     brls::Application::setGlobalQuit(false);
 
     // Mount bundled NotoSansSC (UI/Classic/Lumiere), NotoSerifSC (Fume poetic serif),

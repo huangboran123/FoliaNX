@@ -137,6 +137,9 @@ void FluidBackgroundRenderer::destroy(NVGcontext* vg) {
     nvgImageHandle_ = 0;
     if (fbo_) { glDeleteFramebuffers(1, &fbo_); fbo_ = 0; }
     if (colorTex_) { glDeleteTextures(1, &colorTex_); colorTex_ = 0; }
+    if (coverTex_) { glDeleteTextures(1, &coverTex_); coverTex_ = 0; }
+    uploadedCoverRev_ = 0;
+    hasCoverTex_ = false;
     if (vbo_) { glDeleteBuffers(1, &vbo_); vbo_ = 0; }
     if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
     if (program_) { glDeleteProgram(program_); program_ = 0; }
@@ -200,6 +203,16 @@ bool FluidBackgroundRenderer::ensureGlInitialized(NVGcontext* vg) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
+    // 64x64 soft album cover texture bound on GL_TEXTURE1 for real Fluid/Monet/Nomand cover shaders
+    static const std::uint8_t kFallbackPix[4] = {24, 30, 48, 255};
+    glGenTextures(1, &coverTex_);
+    glBindTexture(GL_TEXTURE_2D, coverTex_);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, kFallbackPix);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
     glGenFramebuffers(1, &fbo_);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTex_, 0);
@@ -220,6 +233,22 @@ bool FluidBackgroundRenderer::ensureGlInitialized(NVGcontext* vg) {
     return glReady_;
 }
 
+void FluidBackgroundRenderer::uploadCoverIfChanged(const std::uint8_t* coverRgba64, std::uint64_t coverRev) {
+    if (!coverTex_) return;
+    if (!coverRgba64 || coverRev == 0) {
+        hasCoverTex_ = false;
+        return;
+    }
+    if (coverRev == uploadedCoverRev_ && hasCoverTex_) return;
+    GLint prevTex = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+    glBindTexture(GL_TEXTURE_2D, coverTex_);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, coverRgba64);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+    uploadedCoverRev_ = coverRev;
+    hasCoverTex_ = true;
+}
+
 void FluidBackgroundRenderer::render(
     NVGcontext* vg,
     float x,
@@ -230,13 +259,17 @@ void FluidBackgroundRenderer::render(
     const ThemePalette& palette,
     const AudioBands& bands,
     BackgroundStyle style,
-    float dimFactor) {
+    float dimFactor,
+    const std::uint8_t* coverRgba64,
+    std::uint64_t coverRev) {
     if (!vg || width <= 0.0f || height <= 0.0f) return;
 
     if (!ensureGlInitialized(vg)) {
         renderNanoVgFallback(vg, x, y, width, height, timeSec, palette, bands, dimFactor);
         return;
     }
+
+    uploadCoverIfChanged(coverRgba64, coverRev);
 
     // Theme-matched opaque backdrop color used both to clear the offscreen FBO and as an
     // opaque NanoVG base layer (prevents Borealis system clear color #EBEBEB from bleeding
@@ -252,7 +285,7 @@ void FluidBackgroundRenderer::render(
         : std::clamp(palette.backdrop.b * 0.72f * dimFactor, 0.0f, 1.0f);
 
     // Preserve Borealis / NanoVG GL state strictly around offscreen FBO pass
-    GLint prevProgram = 0, prevFbo = 0, prevVao = 0, prevArrayBuf = 0, prevTex2d = 0;
+    GLint prevProgram = 0, prevFbo = 0, prevVao = 0, prevArrayBuf = 0, prevTex2d = 0, prevActiveTex = GL_TEXTURE0;
     GLint prevViewport[4]{};
     GLfloat prevClearColor[4]{};
     GLboolean prevBlend = glIsEnabled(GL_BLEND);
@@ -261,6 +294,7 @@ void FluidBackgroundRenderer::render(
     GLboolean prevCull = glIsEnabled(GL_CULL_FACE);
     GLboolean prevStencil = glIsEnabled(GL_STENCIL_TEST);
 
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
     glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
@@ -282,6 +316,10 @@ void FluidBackgroundRenderer::render(
     glClear(GL_COLOR_BUFFER_BIT);
 
     glUseProgram(program_);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, coverTex_);
+    glUniform1i(glGetUniformLocation(program_, "uCoverTex"), 1);
+    glUniform1f(glGetUniformLocation(program_, "uHasCover"), hasCoverTex_ ? 1.0f : 0.0f);
     glUniform1f(glGetUniformLocation(program_, "uTime"), timeSec);
     glUniform2f(glGetUniformLocation(program_, "uResolution"), static_cast<float>(texW_), static_cast<float>(texH_));
     glUniform3f(glGetUniformLocation(program_, "uColor0"), palette.backdrop.r, palette.backdrop.g, palette.backdrop.b);
@@ -290,11 +328,13 @@ void FluidBackgroundRenderer::render(
     glUniform3f(glGetUniformLocation(program_, "uColor3"), palette.orbHighlight.r, palette.orbHighlight.g, palette.orbHighlight.b);
     glUniform1f(glGetUniformLocation(program_, "uBassEnergy"), bands.bass);
     glUniform1f(glGetUniformLocation(program_, "uMidEnergy"), bands.mid);
+    glUniform1f(glGetUniformLocation(program_, "uBeatImpact"), bands.beatImpact);
     glUniform1f(glGetUniformLocation(program_, "uDimFactor"), dimFactor);
     float styleCode = 0.0f;
     if (style == BackgroundStyle::Latent) styleCode = 1.0f;
     else if (style == BackgroundStyle::Monet) styleCode = 2.0f;
-    else if (style == BackgroundStyle::Sora) styleCode = 3.0f;
+    else if (style == BackgroundStyle::Nomand) styleCode = 3.0f;
+    else if (style == BackgroundStyle::Sora) styleCode = 4.0f;
     glUniform1f(glGetUniformLocation(program_, "uStyleMode"), styleCode);
     glUniform1f(glGetUniformLocation(program_, "uDaylight"), palette.isDaylight ? 1.0f : 0.0f);
 
@@ -302,6 +342,7 @@ void FluidBackgroundRenderer::render(
     glDrawArrays(GL_TRIANGLES, 0, 6);
 
     // Restore GL state completely before NanoVG paints the quad
+    glActiveTexture(static_cast<GLenum>(prevActiveTex));
     glBindVertexArray(static_cast<GLuint>(prevVao));
     glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevArrayBuf));
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2d));

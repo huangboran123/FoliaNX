@@ -1,4 +1,5 @@
 #include "folia/sys/bg_audio_engine.hpp"
+#include "folia/beat_tracker.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1531,8 +1532,11 @@ void BgAudioEngine::playbackThreadMain() {
     auto decoder = std::make_unique<ActiveDecoder>();
     std::vector<float> mixFloat(kAudOutFrames * 2, 0.0f);
     float smoothGain = musicVolume_.load(std::memory_order_acquire);
+    float lpSub = 0.0f;
     float lpBass = 0.0f;
     float lpMid = 0.0f;
+    float lpHi = 0.0f;
+    BeatFluxTracker beatTracker;
     double clockFloorSec = 0.0;
 
     while (!quitting_.load(std::memory_order_acquire)) {
@@ -1571,6 +1575,7 @@ void BgAudioEngine::playbackThreadMain() {
 
         if (doStop) {
             decoder->close();
+            beatTracker.reset();
 #if defined(__SWITCH__)
             flushAudOut();
 #endif
@@ -1659,6 +1664,11 @@ void BgAudioEngine::playbackThreadMain() {
                 bands_.mid *= 0.85f;
                 bands_.treble *= 0.85f;
                 bands_.peakPower *= 0.85f;
+                bands_.kickEnergy *= 0.78f;
+                bands_.snareEnergy *= 0.78f;
+                bands_.hihatEnergy *= 0.72f;
+                bands_.beatImpact *= 0.80f;
+                bands_.downbeatImpact *= 0.82f;
             }
             continue;
         }
@@ -1747,20 +1757,48 @@ void BgAudioEngine::playbackThreadMain() {
         std::int16_t* dst = dummyDst.data();
 #endif
 
+        constexpr std::size_t kBeatSubFrames = 1024; // 21.3ms sub-blocks for crisp drum onset timing
+        float subSumKick = 0.0f, subSumSnare = 0.0f, subSumHihat = 0.0f;
+        float peakKick = 0.0f, peakSnare = 0.0f, peakHihat = 0.0f;
+        float peakBeat = 0.0f, peakDownbeat = 0.0f;
+        std::uint32_t latestBeatCnt = 0;
+
         for (std::size_t i = 0; i < kAudOutFrames; ++i) {
             smoothGain += (targetGain - smoothGain) * 0.0025f;
             const float l = mixFloat[i * 2 + 0];
             const float r = mixFloat[i * 2 + 1];
             const float mono = 0.5f * (l + r);
 
-            lpBass += (mono - lpBass) * 0.032f;
-            lpMid  += (mono - lpMid) * 0.24f;
+            lpSub  += (mono - lpSub)  * 0.013f; // ~100 Hz sub-bass kick body
+            lpBass += (mono - lpBass) * 0.032f; // ~245 Hz bass
+            lpMid  += (mono - lpMid)  * 0.24f;  // ~1.8 kHz mid/snare upper
+            lpHi   += (mono - lpHi)   * 0.52f;  // ~5.0 kHz hi-hat split
             const float midBand = lpMid - lpBass;
             const float highBand = mono - lpMid;
+            const float hihatBand = mono - lpHi;
             sumBass += lpBass * lpBass;
             sumMid  += midBand * midBand;
             sumHigh += highBand * highBand;
             sumRms  += mono * mono;
+            subSumKick  += lpSub * lpSub;
+            subSumSnare += midBand * midBand;
+            subSumHihat += hihatBand * hihatBand;
+
+            if (((i + 1) & (kBeatSubFrames - 1)) == 0) {
+                const float invSub = 1.0f / static_cast<float>(kBeatSubFrames);
+                const float kRms = std::clamp(std::sqrt(subSumKick  * invSub) * 4.4f, 0.0f, 1.0f);
+                const float sRms = std::clamp(std::sqrt(subSumSnare * invSub) * 4.6f, 0.0f, 1.0f);
+                const float hRms = std::clamp(std::sqrt(subSumHihat * invSub) * 6.2f, 0.0f, 1.0f);
+                const auto br = beatTracker.update(
+                    kRms, sRms, hRms, static_cast<float>(kBeatSubFrames) / static_cast<float>(kOutSampleRate));
+                peakKick = std::max(peakKick, br.kick);
+                peakSnare = std::max(peakSnare, br.snare);
+                peakHihat = std::max(peakHihat, br.hihat);
+                peakBeat = std::max(peakBeat, br.beatImpact);
+                peakDownbeat = std::max(peakDownbeat, br.downbeatImpact);
+                latestBeatCnt = br.beatCount;
+                subSumKick = subSumSnare = subSumHihat = 0.0f;
+            }
 
             const float sl = std::clamp(l * smoothGain, -1.0f, 1.0f);
             const float sr = std::clamp(r * smoothGain, -1.0f, 1.0f);
@@ -1775,6 +1813,12 @@ void BgAudioEngine::playbackThreadMain() {
             bands_.mid       = bands_.mid       * 0.65f + std::clamp(std::sqrt(sumMid  * invN) * 4.2f, 0.0f, 1.0f) * 0.35f;
             bands_.treble    = bands_.treble    * 0.65f + std::clamp(std::sqrt(sumHigh * invN) * 4.8f, 0.0f, 1.0f) * 0.35f;
             bands_.peakPower = bands_.peakPower * 0.65f + std::clamp(std::sqrt(sumRms  * invN) * 3.2f, 0.0f, 1.0f) * 0.35f;
+            bands_.kickEnergy = peakKick;
+            bands_.snareEnergy = peakSnare;
+            bands_.hihatEnergy = peakHihat;
+            bands_.beatImpact = peakBeat;
+            bands_.downbeatImpact = peakDownbeat;
+            bands_.beatCount = latestBeatCnt;
         }
 
 #if defined(__SWITCH__)

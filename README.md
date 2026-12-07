@@ -1,4 +1,4 @@
-# FoliaNX — 辞曲新境 · Nintendo Switch 原生音乐平台
+# 浮叶音乐（FoliaNX）— 辞曲新境 · Nintendo Switch 原生音乐平台
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Nintendo%20Switch-E60012.svg)](https://github.com/huangboran123/FoliaNX/releases)
@@ -313,8 +313,8 @@ sdmc:/
 
 ### 2. 启动与使用建议
 
-- **推荐以完整应用模式启动**：在 Switch 主界面**按住 `R` 键打开任意已安装游戏（Title Override）**进入 Homebrew Menu 再启动 **FoliaNX**，以获得完整内存、稳定 60fps OpenGL 渲染及系统软键盘支持。
-- **启用后台听歌与游戏内浮层**：需使用 Atmosphère 并安装 **Ultrahand Overlay**（或 Tesla Menu + `nx-ovlloader`）。重启主机后 `boot2.flag` 会自动启动 `folia-sys`，也可在 Ultrahand → 系统模块中免重启启停「FoliaNX 后台播放」。
+- **推荐以完整应用模式启动**：在 Switch 主界面**按住 `R` 键打开任意已安装游戏（Title Override）**进入 Homebrew Menu 再启动 **浮叶音乐**，以获得完整内存、稳定 60fps OpenGL 渲染及系统软键盘支持。
+- **启用后台听歌与游戏内浮层**：需使用 Atmosphère 并安装 **Ultrahand Overlay**（或 Tesla Menu + `nx-ovlloader`）。重启主机后 `boot2.flag` 会自动启动 `folia-sys`，也可在 Ultrahand → 系统模块中免重启启停「浮叶音乐 后台播放」。
 - **创建 HOME 主界面图标**：如需直接从 Switch 桌面启动，可参阅 [HOME-MENU.md](HOME-MENU.md) 使用本机 **Sphaira**（`Install Forwarder`）或 PC 端 **NTON** 生成快捷入口；后续更新仅需覆盖 `sdmc:/switch/FoliaNX/FoliaNX.nro`。
 
 ---

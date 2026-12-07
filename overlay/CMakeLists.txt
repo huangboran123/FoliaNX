@@ -49,11 +49,14 @@ target_link_options(folia_ovl PRIVATE
     "LINKER:-Map,${CMAKE_CURRENT_BINARY_DIR}/FoliaOvl.map"
 )
 
+set(FOLIANX_APP_NAME "浮叶音乐")
+set(FOLIANX_AUTHOR "huangboran")
+set(FOLIANX_VERSION "v0.1.3")
 set(OVL "${CMAKE_CURRENT_BINARY_DIR}/FoliaNX.ovl")
 set(OVL_NACP "${CMAKE_CURRENT_BINARY_DIR}/FoliaNX.nacp")
 
 add_custom_command(OUTPUT "${OVL}"
-    COMMAND "${DKP}/tools/bin/nacptool" --create "FoliaNX" "FoliaNX" "0.1.2" "${OVL_NACP}"
+    COMMAND "${DKP}/tools/bin/nacptool" --create "${FOLIANX_APP_NAME}" "${FOLIANX_AUTHOR}" "${FOLIANX_VERSION}" "${OVL_NACP}"
     COMMAND "${DKP}/tools/bin/elf2nro" "$<TARGET_FILE:folia_ovl>" "${OVL}" "--nacp=${OVL_NACP}"
     DEPENDS folia_ovl
     VERBATIM

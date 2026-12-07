@@ -128,6 +128,66 @@ inline float sdRoundedTriangle(
     return (inside ? -d : d) - cornerRad;
 }
 
+// Exact Euclidean SDF for a circular arc centered at (cx, cy) oriented rightward (+X)
+// spanning [-halfAng, +halfAng] with exact semicircular rounded end-caps (Inigo Quilez sdArc).
+inline float sdArcRoundCap(
+    float px, float py,
+    float cx, float cy,
+    float rad,
+    float halfAng,
+    float halfThick) {
+    const float dx = px - cx;
+    const float dy = std::fabs(py - cy);
+    const float scx = std::cos(halfAng);
+    const float scy = std::sin(halfAng);
+    // If angle is past the arc aperture, measure exact Euclidean distance to the arc endpoint cap
+    const float dist = (scy * dx < scx * dy)
+        ? std::hypot(dx - scx * rad, dy - scy * rad)
+        : std::fabs(std::hypot(dx, dy) - rad);
+    return dist - halfThick;
+}
+
+// Exact Euclidean SDF for a convex polygon (CCW or CW) rounded outward by cornerRad
+template <std::size_t N>
+inline float sdRoundedConvexPoly(
+    float px, float py,
+    const float (&vx)[N],
+    const float (&vy)[N],
+    float cornerRad) {
+    float minD = 1e9f;
+    bool allPos = true;
+    bool allNeg = true;
+    for (std::size_t i = 0; i < N; ++i) {
+        const std::size_t j = (i + 1) % N;
+        minD = std::min(minD, sdSegment(px, py, vx[i], vy[i], vx[j], vy[j]));
+        const float cross = (vx[j] - vx[i]) * (py - vy[i]) - (vy[j] - vy[i]) * (px - vx[i]);
+        if (cross < 0.0f) allPos = false;
+        if (cross > 0.0f) allNeg = false;
+    }
+    const bool inside = allPos || allNeg;
+    return (inside ? -minD : minD) - cornerRad;
+}
+
+// 2x2 Rotated-Grid Supersampling (RGSS) rasterizer for razor-sharp SDF vector icons on RGBA4444
+template <typename SdfFn>
+void drawSdfIconSS2x2(Renderer* r, s32 x0, s32 y0, s32 x1, s32 y1, const RgbF& col, SdfFn&& evalSdf) {
+    static constexpr float kOx[4] = {0.375f, 0.875f, 0.125f, 0.625f};
+    static constexpr float kOy[4] = {0.125f, 0.375f, 0.625f, 0.875f};
+    for (s32 py = y0; py <= y1; ++py) {
+        for (s32 px = x0; px <= x1; ++px) {
+            float covSum = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                const float d = evalSdf(static_cast<float>(px) + kOx[k], static_cast<float>(py) + kOy[k]);
+                covSum += smoothCoverage(d, 0.44f);
+            }
+            const float cov = covSum * 0.25f;
+            if (cov > 0.015f) {
+                blendPixelAA(r, px, py, col, cov);
+            }
+        }
+    }
+}
+
 // Fast anti-aliased rounded rectangle card with optional seamless rounded border.
 // Uses bulk drawRect for the strict opaque interior and SDF AA strictly on the outer ring/corners.
 void drawRoundedCardAA(
@@ -279,7 +339,7 @@ void drawCircleButtonAA(
     }
 }
 
-// Single-pass composite anti-aliased slider thumb knob (accent core + crisp white ring + subtle glow)
+// Single-pass composite anti-aliased slider thumb knob (accent core + crisp white ring; zero black halo when unfocused)
 void drawSliderKnobAA(
     Renderer* r,
     float cx, float cy,
@@ -289,157 +349,123 @@ void drawSliderKnobAA(
     const RgbF& accentCol,
     const RgbF& glowCol) {
     const RgbF white{1.0f, 1.0f, 1.0f};
-    const float glowW = focused ? 3.5f : 1.5f;
-    const RgbF halo = focused ? glowCol : RgbF{0.0f, 0.0f, 0.0f};
+    const float glowW = focused ? 3.5f : 0.0f;
+    const RgbF halo = focused ? glowCol : white;
     drawCircleButtonAA(r, cx, cy, coreRad, whiteRingThick, glowW, accentCol, white, halo, false);
 }
 
-// Anti-aliased Play triangle with subtle iOS/Apple-style rounded corners
+// 2x2 RGSS Anti-aliased Play triangle (properly inset for corner rounding so tip never bloats)
 void drawPlayIconAA(Renderer* r, float cx, float cy, float size, const RgbF& col) {
-    // Optically shifted slightly right (+1.5px) for true visual centering inside circle
-    const float ox = cx + 1.5f;
-    const float ax = ox - size * 0.52f, ay = cy - size * 0.68f;
-    const float bx = ox - size * 0.52f, by = cy + size * 0.68f;
-    const float tx = ox + size * 0.72f, ty = cy;
-    const float cornerR = 1.6f;
+    // Optically shifted slightly right (+1.3px) for balanced visual centering inside the circular button
+    const float ox = cx + 1.3f;
+    const float cornerR = 1.25f;
+    const float ax = ox - size * 0.44f, ay = cy - size * 0.52f;
+    const float bx = ox - size * 0.44f, by = cy + size * 0.52f;
+    const float tx = ox + size * 0.54f, ty = cy;
 
     const s32 x0 = static_cast<s32>(std::floor(ax - cornerR - 2.0f));
     const s32 x1 = static_cast<s32>(std::ceil(tx + cornerR + 2.0f));
     const s32 y0 = static_cast<s32>(std::floor(ay - cornerR - 2.0f));
     const s32 y1 = static_cast<s32>(std::ceil(by + cornerR + 2.0f));
 
-    for (s32 py = y0; py <= y1; ++py) {
-        for (s32 px = x0; px <= x1; ++px) {
-            const float d = sdRoundedTriangle(
-                static_cast<float>(px) + 0.5f, static_cast<float>(py) + 0.5f,
-                ax, ay, bx, by, tx, ty, cornerR);
-            const float cov = smoothCoverage(d, 0.68f);
-            if (cov > 0.01f) blendPixelAA(r, px, py, col, cov);
-        }
-    }
+    drawSdfIconSS2x2(r, x0, y0, x1, y1, col, [=](float fpx, float fpy) {
+        return sdRoundedTriangle(fpx, fpy, ax, ay, bx, by, tx, ty, cornerR);
+    });
 }
 
-// Anti-aliased Pause double rounded pill bars
+// 2x2 RGSS Anti-aliased Pause double crisp rounded bars
 void drawPauseIconAA(Renderer* r, float cx, float cy, float halfH, const RgbF& col) {
-    const float barHW = 2.65f;
-    const float gap = 5.4f;
-    const float rad = 2.1f;
+    const float barHW = 2.55f;
+    const float gap = 4.95f;
+    const float rad = 1.50f;
 
     const s32 x0 = static_cast<s32>(std::floor(cx - gap - barHW - 2.0f));
     const s32 x1 = static_cast<s32>(std::ceil(cx + gap + barHW + 2.0f));
     const s32 y0 = static_cast<s32>(std::floor(cy - halfH - 2.0f));
     const s32 y1 = static_cast<s32>(std::ceil(cy + halfH + 2.0f));
 
-    for (s32 py = y0; py <= y1; ++py) {
-        for (s32 px = x0; px <= x1; ++px) {
-            const float fpx = static_cast<float>(px) + 0.5f;
-            const float fpy = static_cast<float>(py) + 0.5f;
-            const float dL = sdRoundedBox(fpx, fpy, cx - gap, cy, barHW, halfH, rad);
-            const float dR = sdRoundedBox(fpx, fpy, cx + gap, cy, barHW, halfH, rad);
-            const float cov = smoothCoverage(std::min(dL, dR), 0.68f);
-            if (cov > 0.01f) blendPixelAA(r, px, py, col, cov);
-        }
-    }
+    drawSdfIconSS2x2(r, x0, y0, x1, y1, col, [=](float fpx, float fpy) {
+        const float dL = sdRoundedBox(fpx, fpy, cx - gap, cy, barHW, halfH, rad);
+        const float dR = sdRoundedBox(fpx, fpy, cx + gap, cy, barHW, halfH, rad);
+        return std::min(dL, dR);
+    });
 }
 
-// Anti-aliased Previous Track icon (rounded vertical stop bar + smooth left triangle)
+// 2x2 RGSS Anti-aliased Previous Track icon (crisp 2.25px gap between bar & inset triangle, exact height parity)
 void drawPrevIconAA(Renderer* r, float cx, float cy, const RgbF& col) {
-    const float barCx = cx - 6.6f;
-    const float barHW = 1.45f, barHH = 6.8f;
-    const float ax = cx + 6.4f, ay = cy - 5.8f;
-    const float bx = cx + 6.4f, by = cy + 5.8f;
-    const float tx = cx - 3.6f, ty = cy;
-    const float triR = 1.15f;
+    const float barCx = cx - 6.80f;
+    const float barHW = 1.25f, barHH = 6.20f;
+    const float triR = 1.05f;
+    // Outer bar occupies [cx - 8.05, cx - 5.55]; outer triangle occupies [cx - 3.30, cx + 7.50] -> clean 2.25px gap!
+    const float ax = cx + 6.45f, ay = cy - 5.15f;
+    const float bx = cx + 6.45f, by = cy + 5.15f;
+    const float tx = cx - 2.25f, ty = cy;
 
-    const s32 x0 = static_cast<s32>(std::floor(cx - 11.0f));
-    const s32 x1 = static_cast<s32>(std::ceil(cx + 11.0f));
-    const s32 y0 = static_cast<s32>(std::floor(cy - 10.0f));
-    const s32 y1 = static_cast<s32>(std::ceil(cy + 10.0f));
+    const s32 x0 = static_cast<s32>(std::floor(cx - 10.5f));
+    const s32 x1 = static_cast<s32>(std::ceil(cx + 10.5f));
+    const s32 y0 = static_cast<s32>(std::floor(cy - 9.0f));
+    const s32 y1 = static_cast<s32>(std::ceil(cy + 9.0f));
 
-    for (s32 py = y0; py <= y1; ++py) {
-        for (s32 px = x0; px <= x1; ++px) {
-            const float fpx = static_cast<float>(px) + 0.5f;
-            const float fpy = static_cast<float>(py) + 0.5f;
-            const float dBar = sdRoundedBox(fpx, fpy, barCx, cy, barHW, barHH, 1.2f);
-            const float dTri = sdRoundedTriangle(fpx, fpy, ax, ay, bx, by, tx, ty, triR);
-            const float cov = smoothCoverage(std::min(dBar, dTri), 0.68f);
-            if (cov > 0.01f) blendPixelAA(r, px, py, col, cov);
-        }
-    }
+    drawSdfIconSS2x2(r, x0, y0, x1, y1, col, [=](float fpx, float fpy) {
+        const float dBar = sdRoundedBox(fpx, fpy, barCx, cy, barHW, barHH, 1.05f);
+        const float dTri = sdRoundedTriangle(fpx, fpy, ax, ay, bx, by, tx, ty, triR);
+        return std::min(dBar, dTri);
+    });
 }
 
-// Anti-aliased Next Track icon (smooth right triangle + rounded vertical stop bar)
+// 2x2 RGSS Anti-aliased Next Track icon (exact horizontal mirror of Previous Track)
 void drawNextIconAA(Renderer* r, float cx, float cy, const RgbF& col) {
-    const float barCx = cx + 6.6f;
-    const float barHW = 1.45f, barHH = 6.8f;
-    const float ax = cx - 6.4f, ay = cy - 5.8f;
-    const float bx = cx - 6.4f, by = cy + 5.8f;
-    const float tx = cx + 3.6f, ty = cy;
-    const float triR = 1.15f;
+    const float barCx = cx + 6.80f;
+    const float barHW = 1.25f, barHH = 6.20f;
+    const float triR = 1.05f;
+    const float ax = cx - 6.45f, ay = cy - 5.15f;
+    const float bx = cx - 6.45f, by = cy + 5.15f;
+    const float tx = cx + 2.25f, ty = cy;
 
-    const s32 x0 = static_cast<s32>(std::floor(cx - 11.0f));
-    const s32 x1 = static_cast<s32>(std::ceil(cx + 11.0f));
-    const s32 y0 = static_cast<s32>(std::floor(cy - 10.0f));
-    const s32 y1 = static_cast<s32>(std::ceil(cy + 10.0f));
+    const s32 x0 = static_cast<s32>(std::floor(cx - 10.5f));
+    const s32 x1 = static_cast<s32>(std::ceil(cx + 10.5f));
+    const s32 y0 = static_cast<s32>(std::floor(cy - 9.0f));
+    const s32 y1 = static_cast<s32>(std::ceil(cy + 9.0f));
 
-    for (s32 py = y0; py <= y1; ++py) {
-        for (s32 px = x0; px <= x1; ++px) {
-            const float fpx = static_cast<float>(px) + 0.5f;
-            const float fpy = static_cast<float>(py) + 0.5f;
-            const float dBar = sdRoundedBox(fpx, fpy, barCx, cy, barHW, barHH, 1.2f);
-            const float dTri = sdRoundedTriangle(fpx, fpy, ax, ay, bx, by, tx, ty, triR);
-            const float cov = smoothCoverage(std::min(dBar, dTri), 0.68f);
-            if (cov > 0.01f) blendPixelAA(r, px, py, col, cov);
-        }
-    }
+    drawSdfIconSS2x2(r, x0, y0, x1, y1, col, [=](float fpx, float fpy) {
+        const float dBar = sdRoundedBox(fpx, fpy, barCx, cy, barHW, barHH, 1.05f);
+        const float dTri = sdRoundedTriangle(fpx, fpy, ax, ay, bx, by, tx, ty, triR);
+        return std::min(dBar, dTri);
+    });
 }
 
-// Anti-aliased Speaker icon (smooth rounded speaker cone + curved concentric sound-wave arcs)
+// 2x2 RGSS Anti-aliased Speaker icon:
+// - Seamless continuous speaker body (rounded rear box + exact height-matched trapezoid flare, ZERO shoulder notch!)
+// - Exact Euclidean sdArcRoundCap concentric sound waves with smooth semicircular end-caps (or crisp X mute mark)
 void drawSpeakerIconAA(Renderer* r, float x, float cy, const RgbF& col, bool activeWaves) {
     const float waveCx = x + 9.2f;
-    const s32 x0 = static_cast<s32>(std::floor(x - 2.0f));
+    const float hornR = 0.72f;
+    // Continuous rear body [x+0.8 .. x+4.4] height +-2.15f, seamlessly meeting trapezoid flare [x+3.8 .. x+8.6] +-2.15f -> +-5.45f
+    const float trapX[4] = {x + 3.8f, x + 8.6f, x + 8.6f, x + 3.8f};
+    const float trapY[4] = {cy - 2.15f, cy - 5.45f, cy + 5.45f, cy + 2.15f};
+
+    const s32 x0 = static_cast<s32>(std::floor(x - 1.5f));
     const s32 x1 = static_cast<s32>(std::ceil(x + 21.0f));
-    const s32 y0 = static_cast<s32>(std::floor(cy - 10.0f));
-    const s32 y1 = static_cast<s32>(std::ceil(cy + 10.0f));
+    const s32 y0 = static_cast<s32>(std::floor(cy - 9.5f));
+    const s32 y1 = static_cast<s32>(std::ceil(cy + 9.5f));
 
-    for (s32 py = y0; py <= y1; ++py) {
-        for (s32 px = x0; px <= x1; ++px) {
-            const float fpx = static_cast<float>(px) + 0.5f;
-            const float fpy = static_cast<float>(py) + 0.5f;
+    drawSdfIconSS2x2(r, x0, y0, x1, y1, col, [=](float fpx, float fpy) {
+        const float dRear = sdRoundedBox(fpx, fpy, x + 2.6f, cy, 1.85f + hornR, 2.15f + hornR, 1.15f);
+        const float dFlare = sdRoundedConvexPoly(fpx, fpy, trapX, trapY, hornR);
+        float d = std::min(dRear, dFlare);
 
-            // Speaker body: rounded small rectangle + flared cone triangle
-            const float dBase = sdRoundedBox(fpx, fpy, x + 2.6f, cy, 2.4f, 3.2f, 1.1f);
-            const float dCone = sdRoundedTriangle(
-                fpx, fpy,
-                x + 2.5f, cy,
-                x + 9.4f, cy - 6.2f,
-                x + 9.4f, cy + 6.2f,
-                0.85f);
-            float d = std::min(dBase, dCone);
-
-            // Two smooth curved sound-wave arcs on the right side (within +/- 42 degrees)
-            if (activeWaves) {
-                const float dx = fpx - waveCx;
-                const float dy = fpy - cy;
-                if (dx > 0.8f) {
-                    const float dist = std::sqrt(dx * dx + dy * dy);
-                    const float ang = std::fabs(std::atan2(dy, dx));
-                    constexpr float kMaxAng = 0.72f; // ~41 deg
-                    if (ang <= kMaxAng + 0.12f) {
-                        const float dArc1 = std::fabs(dist - 4.4f) - 0.85f;
-                        const float dArc2 = std::fabs(dist - 8.2f) - 0.85f;
-                        const float dAng = (ang - kMaxAng) * dist;
-                        const float dWave1 = std::max(dArc1, dAng);
-                        const float dWave2 = std::max(dArc2, dAng);
-                        d = std::min(d, std::min(dWave1, dWave2));
-                    }
-                }
-            }
-
-            const float cov = smoothCoverage(d, 0.68f);
-            if (cov > 0.01f) blendPixelAA(r, px, py, col, cov);
+        if (activeWaves) {
+            const float dWave1 = sdArcRoundCap(fpx, fpy, waveCx, cy, 4.5f, 0.64f, 0.88f);
+            const float dWave2 = sdArcRoundCap(fpx, fpy, waveCx, cy, 8.2f, 0.72f, 0.88f);
+            d = std::min(d, std::min(dWave1, dWave2));
+        } else {
+            // Crisp rounded mute cross on the right when volume == 0
+            const float dX1 = sdSegment(fpx, fpy, x + 12.2f, cy - 3.1f, x + 17.6f, cy + 3.1f) - 0.85f;
+            const float dX2 = sdSegment(fpx, fpy, x + 12.2f, cy + 3.1f, x + 17.6f, cy - 3.1f) - 0.85f;
+            d = std::min(d, std::min(dX1, dX2));
         }
-    }
+        return d;
+    });
 }
 
 // Render 48x48 RGBA8888 album cover art with smooth rounded corners + subtle cover-tinted rim
@@ -723,7 +749,7 @@ public:
 
             const char* srcTitle = g_ovl.connected
                 ? folia::sourceDisplayName(static_cast<folia::SourceId>(st.sourceId))
-                : "FoliaNX 后台";
+                : "浮叶音乐 后台";
             r->drawString(srcTitle, false, 80, 42, 23.0f, white);
 
             // Anti-aliased platform accent dot + subtitle
@@ -739,7 +765,7 @@ public:
                 drawRoundedCardAA(r, 20, 96, 408, 156, 12.0f, cardBgF, 0.92f, 2.0f, {0.92f, 0.28f, 0.30f});
                 r->drawString("未检测到后台模块 (folia-sys)", false, 36, 134, 20.0f, white);
                 r->drawString("请在 Ultrahand「系统模块」中开启", false, 36, 168, 16.0f, subText);
-                r->drawString("「FoliaNX 后台播放」后自动连接。", false, 36, 194, 16.0f, subText);
+                r->drawString("「浮叶音乐 后台播放」后自动连接。", false, 36, 194, 16.0f, subText);
                 r->drawString("TitleID: 42000000000F011A", false, 36, 228, 14.0f, dimText);
 
                 r->drawRect(18, 656, 412, 1, Color{0x3, 0x3, 0x4, 0xF});

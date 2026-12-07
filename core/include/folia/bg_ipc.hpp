@@ -14,7 +14,7 @@ namespace folia {
 
 constexpr const char* kBgServiceName = "folia:bg";
 constexpr std::uint64_t kBgTitleId = 0x42000000000F011AULL;
-constexpr std::uint32_t kBgIpcVersion = 4;
+constexpr std::uint32_t kBgIpcVersion = 5;
 
 // Compact 48x48 RGBA8888 album cover thumbnail transferred to FoliaNX.ovl on track change (9,216 bytes)
 constexpr std::uint32_t kBgCoverDim = 48;
@@ -146,6 +146,12 @@ struct BgStatus {
     float midEnergy = 0.0f;
     float highEnergy = 0.0f;
     float rmsEnergy = 0.0f;
+    float kickEnergy = 0.0f;
+    float snareEnergy = 0.0f;
+    float hihatEnergy = 0.0f;
+    float beatImpact = 0.0f;
+    float downbeatImpact = 0.0f;
+    std::uint32_t beatCount = 0;
 
     char trackId[128]{};
     char title[192]{};

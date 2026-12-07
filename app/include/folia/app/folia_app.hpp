@@ -214,6 +214,10 @@ public:
     int coverTextureHandle() const { return coverNvgHandle_; }
     int qrTextureHandle() const { return qrNvgHandle_; }
 
+    // Compact 64x64 soft-focus RGBA copy of current album cover for Fluid / Monet / Nomand GL shaders (UI thread)
+    std::uint64_t coverSoftRevision() const { return coverSoftRev_; }
+    const std::vector<std::uint8_t>& coverSoftRgba64() const { return coverSoftRgba64_; }
+
     AudioEngine& audio() { return audio_; }
     const AudioEngine& audio() const { return audio_; }
 
@@ -246,6 +250,13 @@ private:
     std::string lastSyncedBgTrackId_;
     float bgPollTimer_ = 0.0f;
     float bgSeekHoldTimer_ = 0.0f;
+    // 60fps interpolated drum/beat envelopes fed by folia-sys IPC v5 telemetry (never steps at 8Hz!)
+    float bgKickEnv_ = 0.0f;
+    float bgSnareEnv_ = 0.0f;
+    float bgHihatEnv_ = 0.0f;
+    float bgBeatEnv_ = 0.0f;
+    float bgDownbeatEnv_ = 0.0f;
+    std::uint32_t bgLastBeatCount_ = 0;
     std::uint32_t cacheLimitMb_ = 512;
     int fgRecoverAttempts_ = 0;
 
@@ -272,6 +283,8 @@ private:
     ThemePalette targetPalette_;
     int coverNvgHandle_ = 0;
     int qrNvgHandle_ = 0;
+    std::uint64_t coverSoftRev_ = 0;
+    std::vector<std::uint8_t> coverSoftRgba64_; // 64x64x4 RGBA for GL cover-based background shaders
     std::uint64_t uploadedQrGen_ = 0;
     float qrPollTimer_ = 0.0f;
 

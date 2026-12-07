@@ -1200,6 +1200,12 @@ void BgServiceController::fillStatus(BgStatus& out) const {
     out.midEnergy = bands.mid;
     out.highEnergy = bands.treble;
     out.rmsEnergy = bands.peakPower;
+    out.kickEnergy = bands.kickEnergy;
+    out.snareEnergy = bands.snareEnergy;
+    out.hihatEnergy = bands.hihatEnergy;
+    out.beatImpact = bands.beatImpact;
+    out.downbeatImpact = bands.downbeatImpact;
+    out.beatCount = bands.beatCount;
 
     std::lock_guard<std::mutex> lock(stateMutex_);
     out.queueRevision = queueRevision_;

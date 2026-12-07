@@ -817,10 +817,13 @@ void FoliaRootView::draw(NVGcontext* vg, float x, float y, float width, float he
     // 1. Continuous 60fps OpenGL Fluid background with smooth luminance breath between Home and Stage
     const auto palNow = app_.blendedPalette();
     const float dim = palNow.isDaylight ? 1.0f : (0.60f + (0.94f - 0.60f) * p);
+    const auto& softCov = app_.coverSoftRgba64();
     fluid_.render(
         vg, x, y, width, height,
         elapsedSec_, palNow, app_.playbackBands(),
-        app_.backgroundStyle(), dim);
+        app_.backgroundStyle(), dim,
+        softCov.size() == 64u * 64u * 4u ? softCov.data() : nullptr,
+        app_.coverSoftRevision());
 
     // 2. Layered Home Surface (recedes softly in depth as Stage enters; glides forward on return)
     if (p < 0.996f) {
@@ -1072,7 +1075,7 @@ void FoliaRootView::drawHomeTopNav(NVGcontext* vg, float width, float dt) {
     nvgFontSize(vg, 22.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, ui.textPrimary);
-    nvgText(vg, 34.0f, centerY, "FoliaNX", nullptr);
+    nvgText(vg, 34.0f, centerY, "浮叶音乐", nullptr);
 
     // 2. Centered Primary Recessed Segmented Control (faithful to folia-major Grid3DHomeTabs.tsx!)
     // Flanking subtle Switch bumper hints [L] / [R] outside the pure segmented capsule
@@ -2261,7 +2264,7 @@ void FoliaRootView::drawBottomDock(NVGcontext* vg, float width, float height, bo
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
     nvgFontSize(vg, 14.5f);
     nvgFillColor(vg, ui.textPrimary);
-    nvgText(vg, fpX + 60.0f, barY + 9.0f, track ? truncateUtf8(track->title, 22).c_str() : "FoliaNX · 辞曲新境", nullptr);
+    nvgText(vg, fpX + 60.0f, barY + 9.0f, track ? truncateUtf8(track->title, 22).c_str() : "浮叶音乐 · 辞曲新境", nullptr);
 
     nvgFontSize(vg, 11.8f);
     nvgFillColor(vg, ui.textSecondary);

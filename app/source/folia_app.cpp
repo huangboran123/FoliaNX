@@ -539,6 +539,28 @@ void FoliaAppController::tickOnUiThread(NVGcontext* vg, float dtSec) {
         coverNvgHandle_ = nvgCreateImageRGBA(
             vg, incomingCover->width, incomingCover->height, 0, incomingCover->rgba.data());
         targetPalette_ = incomingCover->extractedPalette;
+
+        // Build compact 64x64 center-cropped RGBA buffer for real cover-sampled GL background shaders
+        constexpr int kSoftDim = 64;
+        coverSoftRgba64_.assign(static_cast<std::size_t>(kSoftDim) * kSoftDim * 4, 255);
+        const int sw = incomingCover->width;
+        const int sh = incomingCover->height;
+        const int side = std::min(sw, sh);
+        const int ox = (sw - side) / 2;
+        const int oy = (sh - side) / 2;
+        for (int y = 0; y < kSoftDim; ++y) {
+            const int sy = std::clamp(oy + (y * side) / kSoftDim, 0, sh - 1);
+            for (int x = 0; x < kSoftDim; ++x) {
+                const int sx = std::clamp(ox + (x * side) / kSoftDim, 0, sw - 1);
+                const std::size_t si = (static_cast<std::size_t>(sy) * static_cast<std::size_t>(sw) + static_cast<std::size_t>(sx)) * 4;
+                const std::size_t di = (static_cast<std::size_t>(y) * static_cast<std::size_t>(kSoftDim) + static_cast<std::size_t>(x)) * 4;
+                coverSoftRgba64_[di + 0] = incomingCover->rgba[si + 0];
+                coverSoftRgba64_[di + 1] = incomingCover->rgba[si + 1];
+                coverSoftRgba64_[di + 2] = incomingCover->rgba[si + 2];
+                coverSoftRgba64_[di + 3] = 255;
+            }
+        }
+        ++coverSoftRev_;
     }
 
     if (vg) {
@@ -634,6 +656,14 @@ void FoliaAppController::importBgQueueSnapshot() {
 }
 
 void FoliaAppController::pollBgServiceOnUi(float dtSec) {
+    // Smooth 60fps decay on background drum envelopes so beat FX stay buttery smooth between IPC polls
+    const float dt = std::clamp(dtSec, 0.001f, 0.08f);
+    bgKickEnv_     *= std::exp(-dt * 8.5f);
+    bgSnareEnv_    *= std::exp(-dt * 10.0f);
+    bgHihatEnv_    *= std::exp(-dt * 13.0f);
+    bgBeatEnv_     *= std::exp(-dt * 6.5f);
+    bgDownbeatEnv_ *= std::exp(-dt * 4.2f);
+
     if (bgSeekHoldTimer_ > 0.0f) {
         bgSeekHoldTimer_ = std::max(0.0f, bgSeekHoldTimer_ - dtSec);
     }
@@ -646,7 +676,7 @@ void FoliaAppController::pollBgServiceOnUi(float dtSec) {
     }
 
     bgPollTimer_ += dtSec;
-    if (bgPollTimer_ < 0.12f) return;
+    if (bgPollTimer_ < 0.05f) return; // 20Hz lightweight IPC poll for snappy beat/drum sync
     bgPollTimer_ = 0.0f;
 
     BgStatus st{};
@@ -655,6 +685,17 @@ void FoliaAppController::pollBgServiceOnUi(float dtSec) {
         return;
     }
     bgStatus_ = st;
+    if (st.version >= 5 && static_cast<BgPlayState>(st.playState) == BgPlayState::Playing) {
+        bgKickEnv_     = std::max(bgKickEnv_, std::clamp(st.kickEnergy, 0.0f, 1.0f));
+        bgSnareEnv_    = std::max(bgSnareEnv_, std::clamp(st.snareEnergy, 0.0f, 1.0f));
+        bgHihatEnv_    = std::max(bgHihatEnv_, std::clamp(st.hihatEnergy, 0.0f, 1.0f));
+        bgBeatEnv_     = std::max(bgBeatEnv_, std::clamp(st.beatImpact, 0.0f, 1.0f));
+        bgDownbeatEnv_ = std::max(bgDownbeatEnv_, std::clamp(st.downbeatImpact, 0.0f, 1.0f));
+        if (st.beatCount != bgLastBeatCount_) {
+            bgLastBeatCount_ = st.beatCount;
+            bgBeatEnv_ = std::max(bgBeatEnv_, 0.55f);
+        }
+    }
 
     // Smooth clock convergence with anti-bounce Seek hold window (eliminates seek snap-back & 0.35s drift!)
     if (bgSeekHoldTimer_ <= 0.0f) {
@@ -812,11 +853,18 @@ AudioBands FoliaAppController::playbackBands() const {
         b.mid = bgStatus_.midEnergy;
         b.treble = bgStatus_.highEnergy;
         b.peakPower = bgStatus_.rmsEnergy;
+        b.kickEnergy = bgKickEnv_;
+        b.snareEnergy = bgSnareEnv_;
+        b.hihatEnergy = bgHihatEnv_;
+        b.beatImpact = bgBeatEnv_;
+        b.downbeatImpact = bgDownbeatEnv_;
+        b.beatCount = bgLastBeatCount_;
         for (std::size_t i = 0; i < AudioBands::kSpectrumBins; ++i) {
             const float u = static_cast<float>(i) / static_cast<float>(AudioBands::kSpectrumBins - 1);
             const float w = (u < 0.33f) ? b.bass : (u < 0.68f ? b.mid : b.treble);
             const float ripple = 0.72f + 0.28f * std::sin(static_cast<float>(bgSmoothPosSec_ * 5.0 + i * 0.65));
-            b.bins[i] = std::clamp(w * ripple, 0.0f, 1.0f);
+            const float kickBoost = (u < 0.22f) ? (b.kickEnergy * 0.25f) : 0.0f;
+            b.bins[i] = std::clamp(w * ripple + kickBoost, 0.0f, 1.0f);
         }
         return b;
     }

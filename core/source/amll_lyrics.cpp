@@ -29,7 +29,7 @@ std::optional<LyricDocument> AmllLyricProvider::fetchByPlatformId(SourceId sourc
     HttpRequest req;
     req.url = std::string(kAmllBaseUrl) + "/v1/lyrics/get?" + paramKey + "=" + urlEncode(songId);
     req.timeoutMs = 5000;
-    req.headers["User-Agent"] = "FoliaNX/0.1.0 (Switch)";
+    req.headers["User-Agent"] = "FoliaNX/0.1.3 (Switch)";
 
     auto resp = http_->send(req);
     if (!resp.ok() || resp.body.empty()) return std::nullopt;
@@ -61,7 +61,7 @@ std::optional<LyricDocument> AmllLyricProvider::searchAndFetch(const std::string
     HttpRequest req;
     req.url = url;
     req.timeoutMs = 5000;
-    req.headers["User-Agent"] = "FoliaNX/0.1.0 (Switch)";
+    req.headers["User-Agent"] = "FoliaNX/0.1.3 (Switch)";
 
     auto resp = http_->send(req);
     if (!resp.ok() || resp.body.empty()) return std::nullopt;

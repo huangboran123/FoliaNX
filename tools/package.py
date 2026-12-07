@@ -6,12 +6,14 @@ from struct import unpack_from
 from zipfile import ZIP_DEFLATED, ZipFile
 
 NAME = "FoliaNX"
-VERSION = "0.1.2"
+DISPLAY_NAME = "浮叶音乐"
+AUTHOR = "huangboran"
+VERSION = "v0.1.3"
 SYS_TID = "42000000000F011A"
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def verify_nro(data: bytes) -> tuple[str, int, int]:
+def verify_nro(data: bytes) -> tuple[str, str, str, int, int]:
     if len(data) < 0x100:
         raise ValueError("NRO file is unexpectedly small")
     if data[0x10:0x14] != b"NRO0":
@@ -34,9 +36,13 @@ def verify_nro(data: bytes) -> tuple[str, int, int]:
         raise ValueError(f"Embedded RomFS is missing or too small ({romfs_sz} bytes)")
 
     nacp_base = nro_size + nacp_off
+    title_raw = data[nacp_base + 0x0000 : nacp_base + 0x0200]
+    author_raw = data[nacp_base + 0x0200 : nacp_base + 0x0300]
     version_raw = data[nacp_base + 0x3060 : nacp_base + 0x3070]
+    actual_title = title_raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    actual_author = author_raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
     actual_version = version_raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-    return actual_version, icon_sz, romfs_sz
+    return actual_title, actual_author, actual_version, icon_sz, romfs_sz
 
 
 def verify_pfs0(data: bytes) -> None:
@@ -59,9 +65,13 @@ def main() -> None:
     args = parser.parse_args()
 
     data = args.nro.read_bytes()
-    actual_version, icon_sz, romfs_sz = verify_nro(data)
+    actual_title, actual_author, actual_version, icon_sz, romfs_sz = verify_nro(data)
+    if actual_title != DISPLAY_NAME:
+        raise ValueError(f"Expected NACP title {DISPLAY_NAME!r}, got {actual_title!r}")
+    if actual_author != AUTHOR:
+        raise ValueError(f"Expected NACP author {AUTHOR!r}, got {actual_author!r}")
     if actual_version != VERSION:
-        raise ValueError(f"Expected NACP version {VERSION}, got {actual_version!r}")
+        raise ValueError(f"Expected NACP version {VERSION!r}, got {actual_version!r}")
 
     sys_data = None
     if args.sysmodule:
@@ -161,7 +171,7 @@ def main() -> None:
         extra_info += f", sys={len(sys_data)}B"
     if ovl_data is not None:
         extra_info += f", ovl={len(ovl_data)}B"
-    print(f"{NAME} {actual_version} verified: icon={icon_sz}B, romfs={romfs_sz}B, nro={len(data)}B{extra_info}")
+    print(f"{DISPLAY_NAME} ({NAME}) {actual_version} by {actual_author} verified: icon={icon_sz}B, romfs={romfs_sz}B, nro={len(data)}B{extra_info}")
     print(sums, end="")
 
 
