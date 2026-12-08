@@ -83,7 +83,12 @@ private:
     void loadVaultLockedOrAsync();
     void loadBgState();
     void saveBgState();
-    void resolveAndStartTrack(const Track& track, std::uint64_t gen, double startPosSec = 0.0, bool isRecovery = false);
+    void resolveAndStartTrack(
+        const Track& track,
+        std::uint64_t gen,
+        double startPosSec = 0.0,
+        bool isRecovery = false,
+        bool urlExpired = false);
     void recoverCurrentTrackAt(double resumePosSec, bool urlExpired, bool manualTrigger);
     void fetchCoverAndExtractColor(const Track& track, std::uint64_t gen);
 
@@ -118,6 +123,7 @@ private:
     AudioQuality preferredQuality_ = AudioQuality::ExHigh;
     std::int32_t lyricOffsetMs_ = 0;
     int recoverAttempts_ = 0;
+    double lastResumePosSec_ = 0.0;
     std::atomic<std::uint32_t> desiredCacheLimitMb_{512};
     std::atomic<bool> gameVolWake_{true};
     std::atomic<bool> stateSaveDirty_{false};

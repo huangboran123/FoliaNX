@@ -122,11 +122,19 @@ public:
             readPos_ = 0;
             totalSize_ = -1;
             eof_ = false;
+            reachedContentEnd_ = false;
             ioError_ = false;
             urlExpired_ = false;
             closing_ = false;
             seekRequested_ = false;
             seekTarget_ = 0;
+            spoolActive_ = false;
+            spoolComplete_ = false;
+            spoolPath_.clear();
+            spoolWritten_ = 0;
+            spoolFlushed_ = 0;
+            spoolFinalSize_ = 0;
+            consumerWaitingForSpool_.store(false, std::memory_order_release);
             activeFetchGen_.fetch_add(1, std::memory_order_acq_rel);
         }
 
@@ -202,13 +210,46 @@ public:
             threadStarted_ = false;
         }
 
-        std::lock_guard<std::mutex> lock(mutex_);
-        ring_.clear();
-        ring_.shrink_to_fit();
-        winStart_ = winEnd_ = readPos_ = 0;
-        totalSize_ = -1;
-        eof_ = false;
-        seekRequested_ = false;
+        // Consumer reader handle & producer writer handle are both safe to finalize now
+        if (spoolReadFp_) {
+            std::fclose(spoolReadFp_);
+            spoolReadFp_ = nullptr;
+        }
+        spoolReadStdioBuf_.clear();
+        spoolReadStdioBuf_.shrink_to_fit();
+
+        std::string spPath;
+        bool spComplete = false;
+        std::int64_t spFinalSz = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            spPath = std::move(spoolPath_);
+            spComplete = spoolComplete_;
+            spFinalSz = spoolFinalSize_;
+            spoolPath_.clear();
+            spoolActive_ = false;
+            spoolComplete_ = false;
+            spoolWritten_ = 0;
+            spoolFlushed_ = 0;
+            spoolFinalSize_ = 0;
+            ring_.clear();
+            ring_.shrink_to_fit();
+            winStart_ = winEnd_ = readPos_ = 0;
+            totalSize_ = -1;
+            eof_ = false;
+            reachedContentEnd_ = false;
+            seekRequested_ = false;
+        }
+
+        // Commit or discard the .part file ONLY after every open FILE* handle is closed (Horizon OS fsdev requirement!)
+        if (!spPath.empty() && cacheOpt_.cache) {
+            if (spComplete && spFinalSz > 0) {
+                cacheOpt_.cache->commitPartFile(
+                    cacheOpt_.cacheKey, spPath, static_cast<std::uint64_t>(spFinalSz));
+            } else {
+                cacheOpt_.cache->abortPartFile(spPath);
+            }
+        }
     }
 
     bool aborted() const {
@@ -227,6 +268,16 @@ public:
         return urlExpired_;
     }
 
+    bool reachedContentEnd() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return reachedContentEnd_;
+    }
+
+    bool isFullySpooled() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return spoolActive_ && spoolComplete_ && !spoolPath_.empty();
+    }
+
     std::size_t read(void* dst, std::size_t bytes) {
         if (!dst || bytes == 0 || aborted()) return 0;
         auto* out = static_cast<std::uint8_t*>(dst);
@@ -236,11 +287,7 @@ public:
         while (totalRead < bytes && !aborted() && !closing_) {
             if (totalSize_ >= 0 && readPos_ >= totalSize_) break;
 
-            if (readPos_ < winStart_) {
-                // Defensive re-sync if consumer ever fell behind ring tail
-                requestSeekLocked(readPos_);
-            }
-
+            // 1. Fast path: hit inside 256 KiB in-RAM ring buffer (zero SD I/O)
             if (readPos_ >= winStart_ && readPos_ < winEnd_) {
                 const std::size_t avail = static_cast<std::size_t>(winEnd_ - readPos_);
                 const std::size_t n = std::min(bytes - totalRead, avail);
@@ -251,6 +298,58 @@ public:
                 updateBufferPercentLocked();
                 spaceCv_.notify_one();
                 continue;
+            }
+
+            // 2. Local spool-to-SD path: read already-flushed bytes directly from .part without blocking producer
+            if (spoolActive_ && !spoolPath_.empty() && readPos_ >= 0 && readPos_ < spoolFlushed_) {
+                const std::string spPath = spoolPath_;
+                const std::int64_t pos = readPos_;
+                const std::size_t avail = static_cast<std::size_t>(spoolFlushed_ - pos);
+                const std::size_t want = std::min(bytes - totalRead, avail);
+                lock.unlock();
+
+                std::size_t got = 0;
+                if (!spoolReadFp_) {
+                    spoolReadFp_ = std::fopen(spPath.c_str(), "rb");
+                    if (spoolReadFp_) {
+                        if (spoolReadStdioBuf_.size() != 16 * 1024) {
+                            spoolReadStdioBuf_.resize(16 * 1024);
+                        }
+                        std::setvbuf(spoolReadFp_, spoolReadStdioBuf_.data(), _IOFBF, spoolReadStdioBuf_.size());
+                    }
+                }
+                if (spoolReadFp_) {
+                    std::clearerr(spoolReadFp_);
+                    if (std::fseek(spoolReadFp_, static_cast<long>(pos), SEEK_SET) == 0) {
+                        got = std::fread(out + totalRead, 1, want, spoolReadFp_);
+                    }
+                }
+
+                lock.lock();
+                if (closing_ || aborted()) break;
+                if (readPos_ != pos) continue; // Concurrent seek moved cursor
+                if (got > 0) {
+                    readPos_ += static_cast<std::int64_t>(got);
+                    totalRead += got;
+                    updateBufferPercentLocked();
+                    continue;
+                }
+                if (eof_ || ioError_) break;
+                consumerWaitingForSpool_.store(true, std::memory_order_release);
+                dataCv_.wait_for(lock, std::chrono::milliseconds(15));
+                continue;
+            }
+
+            // 3. Producer has written bytes to stdio buffer that aren't flushed to SD yet
+            if (spoolActive_ && !spoolComplete_ && readPos_ >= spoolFlushed_ && readPos_ < spoolWritten_) {
+                consumerWaitingForSpool_.store(true, std::memory_order_release);
+                dataCv_.wait_for(lock, std::chrono::milliseconds(15));
+                continue;
+            }
+
+            if (!spoolActive_ && readPos_ < winStart_) {
+                // Defensive re-sync if consumer ever fell behind unspooled RAM ring tail
+                requestSeekLocked(readPos_);
             }
 
             if (eof_ || ioError_) break;
@@ -277,8 +376,9 @@ public:
         } else if (origin == SEEK_CUR) {
             next = readPos_ + offset;
         } else if (origin == SEEK_END) {
-            // Avoid pointless HTTP reconnect to EOF when dr_mp3 probes optional ID3v1 tags on open
-            if (isHttp_ || totalSize_ < 0) return false;
+            // Allow SEEK_END for local files or fully-spooled streams; avoid pointless HTTP reconnects to EOF otherwise
+            const bool localRandomAccess = (!isHttp_) || (spoolActive_ && spoolComplete_);
+            if (!localRandomAccess || totalSize_ < 0) return false;
             next = totalSize_ + offset;
         } else {
             return false;
@@ -294,15 +394,38 @@ public:
             return true;
         }
 
-        // Case 2: Small forward skip (e.g. skipping ID3v2/FLAC cover metadata) — let active stream cruise past it!
-        if (next > winEnd_ && (next - winEnd_) <= kMaxInStreamSkip && !eof_ && !ioError_) {
+        // Case 2: Instant local hit inside SD spool file (zero HTTP reconnect!)
+        if (spoolActive_ && !spoolPath_.empty() && next >= 0 && next <= spoolWritten_) {
+            readPos_ = next;
+            if (next > spoolFlushed_) {
+                consumerWaitingForSpool_.store(true, std::memory_order_release);
+            }
+            updateBufferPercentLocked();
+            return true;
+        }
+
+        // Case 3: Small forward skip in full-speed spool (<= 512 KiB) or unspooled ring (<= 128 KiB)
+        if (spoolActive_ && !eof_ && !ioError_ && next > spoolWritten_ && (next - spoolWritten_) <= 512 * 1024) {
+            readPos_ = next;
+            consumerWaitingForSpool_.store(true, std::memory_order_release);
+            updateBufferPercentLocked();
+            return true;
+        }
+        if (!spoolActive_ && next > winEnd_ && (next - winEnd_) <= kMaxInStreamSkip && !eof_ && !ioError_) {
             readPos_ = next;
             trimBehindLocked();
             spaceCv_.notify_one();
             return true;
         }
 
-        // Case 3: Out-of-window scrub — abort active stream and reconnect once at `next`
+        // Case 4: Far out-of-window scrub — close spool reader cleanly and reconnect once at `next`
+        if (spoolActive_ && !spoolComplete_) {
+            if (spoolReadFp_) {
+                std::fclose(spoolReadFp_);
+                spoolReadFp_ = nullptr;
+            }
+            spoolActive_ = false;
+        }
         requestSeekLocked(next);
         return true;
     }
@@ -355,11 +478,12 @@ private:
             setBufferPercent(100);
             return;
         }
-        if (eof_) {
+        if (eof_ || (spoolActive_ && spoolComplete_)) {
             setBufferPercent(100);
             return;
         }
-        const std::int64_t ahead = std::max<std::int64_t>(0, winEnd_ - readPos_);
+        const std::int64_t availEnd = spoolActive_ ? std::max(winEnd_, spoolFlushed_) : winEnd_;
+        const std::int64_t ahead = std::max<std::int64_t>(0, availEnd - readPos_);
         constexpr std::int64_t kMaxAhead = static_cast<std::int64_t>(kRingCap - kRingKeepBehind);
         const int pct = std::clamp<int>(static_cast<int>((ahead * 100) / kMaxAhead), 0, 100);
         setBufferPercent(static_cast<std::uint8_t>(pct));
@@ -377,6 +501,7 @@ private:
         winStart_ = target;
         winEnd_ = target;
         eof_ = false;
+        reachedContentEnd_ = false;
         ioError_ = false;
         seekTarget_ = target;
         seekRequested_ = true;
@@ -523,6 +648,7 @@ private:
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (!seekRequested_) {
                     eof_ = true;
+                    reachedContentEnd_ = true;
                     dataCv_.notify_all();
                 }
                 continue;
@@ -537,31 +663,46 @@ private:
         std::int64_t curOffset = 0;
         int consecutiveErrors = 0;
 
-        // Optional sequential record-while-streaming disk cache (.part -> atomic commit at EOF)
+        // Full-speed spool-to-SD writer: eliminates 256 KiB TCP back-pressure against CDNs!
+        // While spooling, the producer downloads the entire song at full Wi-Fi speed (2-4s) and closes
+        // the network socket; close() atomically commits .part -> .dat once consumer handles close.
         std::FILE* cacheFp = nullptr;
         std::string cachePartPath;
         std::vector<char> cacheStdioBuf;
         std::int64_t cacheWritten = 0;
+        std::int64_t cacheFlushed = 0;
         bool cacheDisabled = !(cacheOpt_.cache && !cacheOpt_.cacheKey.empty() && cacheOpt_.cache->limitMb() > 0);
-        bool cacheCommitted = false;
+        bool spoolFinalized = false;
 
         auto abortCacheRecording = [&]() {
             if (cacheFp) {
                 std::fclose(cacheFp);
                 cacheFp = nullptr;
             }
-            if (!cachePartPath.empty() && cacheOpt_.cache) {
-                cacheOpt_.cache->abortPartFile(cachePartPath);
-            }
-            cachePartPath.clear();
             cacheStdioBuf.clear();
             cacheStdioBuf.shrink_to_fit();
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                spoolActive_ = false;
+                spoolComplete_ = false;
+                spoolWritten_ = 0;
+                spoolFlushed_ = 0;
+                spoolFinalSize_ = 0;
+                // Keep spoolPath_ intact so close() removes the .part file safely AFTER spoolReadFp_ closes!
+            }
+            cachePartPath.clear();
             cacheWritten = 0;
+            cacheFlushed = 0;
             cacheDisabled = true;
         };
 
-        auto ensureCacheOpenAtZero = [&]() {
-            if (cacheDisabled || cacheFp || cacheCommitted || curOffset != 0) return;
+        auto ensureCacheOpenAtZero = [&](std::int64_t knownTotal) {
+            if (cacheDisabled || cacheFp || spoolFinalized || curOffset != 0) return;
+            const std::uint64_t limitBytes = static_cast<std::uint64_t>(cacheOpt_.cache->limitMb()) * 1024ULL * 1024ULL;
+            if (knownTotal > 0 && static_cast<std::uint64_t>(knownTotal) > limitBytes) {
+                cacheDisabled = true;
+                return;
+            }
             cachePartPath = cacheOpt_.cache->beginPartPath(cacheOpt_.cacheKey);
             if (cachePartPath.empty()) {
                 cacheDisabled = true;
@@ -576,23 +717,39 @@ private:
             cacheStdioBuf.resize(16 * 1024);
             std::setvbuf(cacheFp, cacheStdioBuf.data(), _IOFBF, cacheStdioBuf.size());
             cacheWritten = 0;
+            cacheFlushed = 0;
+            // Caller already holds mutex_ when invoked from onHeaders
+            spoolPath_ = cachePartPath;
+            spoolActive_ = true;
+            spoolComplete_ = false;
+            spoolWritten_ = 0;
+            spoolFlushed_ = 0;
+            spoolFinalSize_ = 0;
         };
 
-        auto finalizeCacheIfComplete = [&](std::int64_t expectedTotal) {
-            if (!cacheFp || cacheCommitted) return;
-            if (expectedTotal > 0 && cacheWritten == expectedTotal) {
+        auto flushSpoolNow = [&]() {
+            if (!cacheFp) return;
+            if (cacheFlushed < cacheWritten) {
                 std::fflush(cacheFp);
-                std::fclose(cacheFp);
-                cacheFp = nullptr;
-                cacheStdioBuf.clear();
-                cacheStdioBuf.shrink_to_fit();
-                if (cacheOpt_.cache->commitPartFile(cacheOpt_.cacheKey, cachePartPath, static_cast<std::uint64_t>(cacheWritten))) {
-                    cacheCommitted = true;
-                }
-                cachePartPath.clear();
-            } else {
-                abortCacheRecording();
+                cacheFlushed = cacheWritten;
             }
+        };
+
+        auto finishSpoolWriter = [&](std::int64_t expectedTotal) {
+            if (!cacheFp || spoolFinalized) return;
+            flushSpoolNow();
+            std::fclose(cacheFp);
+            cacheFp = nullptr;
+            cacheStdioBuf.clear();
+            cacheStdioBuf.shrink_to_fit();
+            spoolFinalized = true;
+            // Note: leave .part -> .dat rename to close() after consumer's spoolReadFp_ is closed!
+            const bool validFull = (expectedTotal > 0 && cacheWritten == expectedTotal) ||
+                                   (expectedTotal <= 0 && cacheWritten >= 2048);
+            spoolFlushed_ = cacheWritten;
+            spoolWritten_ = cacheWritten;
+            spoolComplete_ = validFull;
+            spoolFinalSize_ = validFull ? cacheWritten : 0;
         };
 
         auto speedWindowStart = std::chrono::steady_clock::now();
@@ -600,6 +757,7 @@ private:
 
         while (!aborted()) {
             std::uint64_t myFetchGen = 0;
+            bool silentResume = false;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 if (closing_) break;
@@ -609,7 +767,10 @@ private:
                     consecutiveErrors = 0;
                     setRetryCount(0);
                     if (cacheFp && curOffset != cacheWritten) {
+                        lock.unlock();
                         abortCacheRecording();
+                        lock.lock();
+                        if (closing_) break;
                     } else if (!cacheFp && curOffset > 0) {
                         cacheDisabled = true;
                     }
@@ -618,17 +779,22 @@ private:
                     spaceCv_.wait_for(lock, std::chrono::milliseconds(60));
                     continue;
                 } else {
-                    curOffset = winEnd_;
+                    curOffset = (spoolActive_ && cacheFp) ? cacheWritten : winEnd_;
                 }
                 myFetchGen = activeFetchGen_.load(std::memory_order_acquire);
                 if (totalSize_ >= 0 && curOffset >= totalSize_) {
+                    if (cacheFp) finishSpoolWriter(totalSize_);
                     eof_ = true;
+                    reachedContentEnd_ = true;
                     updateBufferPercentLocked();
                     setSpeedKBps(0);
+                    setNetState(BgNetState::Streaming);
                     dataCv_.notify_all();
-                    finalizeCacheIfComplete(totalSize_);
                     continue;
                 }
+                const std::int64_t availEnd = spoolActive_ ? std::max(winEnd_, spoolFlushed_) : winEnd_;
+                const std::int64_t ahead = availEnd - readPos_;
+                silentResume = (curOffset > 0 && ahead >= 16 * 1024 && consecutiveErrors == 0);
             }
 
             if (consecutiveErrors > 0) {
@@ -636,11 +802,11 @@ private:
                 setRetryCount(static_cast<std::uint8_t>(std::min(consecutiveErrors, 9)));
             } else if (curOffset == 0) {
                 setNetState(BgNetState::Connecting);
-            } else {
+            } else if (!silentResume) {
                 setNetState(BgNetState::Buffering);
             }
 
-            // Single continuous open-ended GET (`Range: bytes=<curOffset>-`) — ZERO per-96KB reconnects!
+            // Single continuous open-ended GET (`Range: bytes=<curOffset>-`)
             HttpRequest req;
             req.method = "GET";
             req.url = stream_.url;
@@ -653,8 +819,10 @@ private:
             bool headerAccepted = false;
             bool receivedAny = false;
             bool hitUrlExpired = false;
+            bool hitRangeEof = false;
             std::int64_t expectedStreamEnd = -1;
             std::int64_t streamCursor = curOffset;
+            std::int64_t skipPrefixRemaining = 0;
 
             auto isFetchAborted = [this, myFetchGen]() -> bool {
                 return closing_ || aborted() || seekRequested_ ||
@@ -667,6 +835,13 @@ private:
                     if (isFetchAborted()) return false;
                     if (statusCode == 401 || statusCode == 403 || statusCode == 410) {
                         hitUrlExpired = true;
+                        char dbg[96];
+                        std::snprintf(dbg, sizeof(dbg), "http=%d off=%lld", statusCode, static_cast<long long>(curOffset));
+                        logAudioDiag("url_expired", dbg);
+                        return false;
+                    }
+                    if (statusCode == 416 && curOffset > 0) {
+                        hitRangeEof = true;
                         return false;
                     }
                     if (statusCode == 206) {
@@ -680,77 +855,162 @@ private:
                             if (totalSize_ < 0) totalSize_ = expectedStreamEnd;
                         }
                         if (curOffset == 0 && !cacheDisabled) {
-                            ensureCacheOpenAtZero();
+                            ensureCacheOpenAtZero(totalSize_);
                         }
-                        setNetState(BgNetState::Buffering);
+                        if (!silentResume) setNetState(BgNetState::Buffering);
                         return true;
                     }
-                    if (statusCode == 200 && curOffset == 0) {
-                        headerAccepted = true;
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        if (contentLen > 0) {
-                            totalSize_ = contentLen;
-                            expectedStreamEnd = contentLen;
+                    if (statusCode == 200) {
+                        if (curOffset == 0) {
+                            headerAccepted = true;
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            if (contentLen > 0) {
+                                totalSize_ = contentLen;
+                                expectedStreamEnd = contentLen;
+                            }
+                            if (!cacheDisabled) {
+                                ensureCacheOpenAtZero(totalSize_);
+                            }
+                            setNetState(BgNetState::Buffering);
+                            return true;
                         }
-                        if (!cacheDisabled) {
-                            ensureCacheOpenAtZero();
+                        // Fallback for servers that ignore Range (e.g. Navidrome transcoded streams): skip prefix bytes!
+                        if (curOffset <= 12 * 1024 * 1024) {
+                            headerAccepted = true;
+                            skipPrefixRemaining = curOffset;
+                            streamCursor = 0;
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            if (contentLen > 0) {
+                                totalSize_ = contentLen;
+                                expectedStreamEnd = contentLen;
+                            }
+                            if (!silentResume) setNetState(BgNetState::Buffering);
+                            return true;
                         }
-                        setNetState(BgNetState::Buffering);
-                        return true;
                     }
+                    char dbg[96];
+                    std::snprintf(dbg, sizeof(dbg), "unexpected http=%d off=%lld", statusCode, static_cast<long long>(curOffset));
+                    logAudioDiag("http_status", dbg);
                     return false;
                 },
                 [&](const std::uint8_t* data, std::size_t sz) -> bool {
-                    if (sz > 0) {
-                        receivedAny = true;
-                        speedWindowBytes += sz;
-                        const auto now = std::chrono::steady_clock::now();
-                        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - speedWindowStart).count();
-                        if (elapsedMs >= 600) {
-                            const double kbps = (static_cast<double>(speedWindowBytes) / 1024.0) /
-                                                (static_cast<double>(elapsedMs) / 1000.0);
-                            setSpeedKBps(static_cast<std::uint16_t>(std::clamp(kbps, 0.0, 65535.0)));
-                            speedWindowStart = now;
-                            speedWindowBytes = 0;
-                        }
-                        // Record raw sequential bytes to disk cache .part BEFORE ring skip trims ID3 headers
-                        if (cacheFp && streamCursor == cacheWritten) {
-                            const std::size_t wr = std::fwrite(data, 1, sz, cacheFp);
-                            if (wr == sz) {
-                                cacheWritten += static_cast<std::int64_t>(sz);
-                            } else {
-                                abortCacheRecording();
-                            }
-                        }
-                        streamCursor += static_cast<std::int64_t>(sz);
+                    if (isFetchAborted()) return false;
+                    if (sz == 0) return true;
+
+                    if (skipPrefixRemaining > 0) {
+                        const std::size_t drop = static_cast<std::size_t>(
+                            std::min<std::int64_t>(static_cast<std::int64_t>(sz), skipPrefixRemaining));
+                        data += drop;
+                        sz -= drop;
+                        skipPrefixRemaining -= static_cast<std::int64_t>(drop);
+                        streamCursor += static_cast<std::int64_t>(drop);
+                        if (sz == 0) return !isFetchAborted();
                     }
+
+                    receivedAny = true;
+                    if (consecutiveErrors > 0) {
+                        consecutiveErrors = 0;
+                        setRetryCount(0);
+                    }
+                    speedWindowBytes += sz;
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - speedWindowStart).count();
+                    if (elapsedMs >= 600) {
+                        const double kbps = (static_cast<double>(speedWindowBytes) / 1024.0) /
+                                            (static_cast<double>(elapsedMs) / 1000.0);
+                        setSpeedKBps(static_cast<std::uint16_t>(std::clamp(kbps, 0.0, 65535.0)));
+                        speedWindowStart = now;
+                        speedWindowBytes = 0;
+                    }
+
+                    // Mode A: Full-speed Spool-to-SD (NEVER stalls TCP socket on 256 KiB RAM ring full!)
+                    if (cacheFp && streamCursor == cacheWritten) {
+                        const std::size_t wr = std::fwrite(data, 1, sz, cacheFp);
+                        if (wr == sz) {
+                            cacheWritten += static_cast<std::int64_t>(sz);
+                            const bool needFlush =
+                                (cacheWritten <= 64 * 1024) ||
+                                ((cacheWritten - cacheFlushed) >= 32 * 1024) ||
+                                consumerWaitingForSpool_.exchange(false, std::memory_order_acq_rel);
+                            if (needFlush) {
+                                flushSpoolNow();
+                            }
+                            {
+                                std::lock_guard<std::mutex> lock(mutex_);
+                                if (closing_ || aborted() || seekRequested_ ||
+                                    activeFetchGen_.load(std::memory_order_acquire) != myFetchGen) {
+                                    return false;
+                                }
+                                spoolWritten_ = cacheWritten;
+                                spoolFlushed_ = cacheFlushed;
+                                // Opportunistically fill RAM ring while space exists (no blocking!)
+                                trimBehindLocked();
+                                if (winEnd_ == streamCursor) {
+                                    const std::size_t used = static_cast<std::size_t>(winEnd_ - winStart_);
+                                    if (used + sz <= kRingCap) {
+                                        copyToRingLocked(winEnd_, data, sz);
+                                        winEnd_ += static_cast<std::int64_t>(sz);
+                                    }
+                                }
+                                updateBufferPercentLocked();
+                                const std::int64_t availEnd = std::max(winEnd_, spoolFlushed_);
+                                if ((availEnd - readPos_) >= static_cast<std::int64_t>(kRingInitialWarmup)) {
+                                    setNetState(BgNetState::Streaming);
+                                }
+                                dataCv_.notify_all();
+                            }
+                            streamCursor += static_cast<std::int64_t>(sz);
+                            return true;
+                        } else {
+                            // SD write failed (e.g. card full) -> fall back seamlessly to RAM ring Mode B
+                            abortCacheRecording();
+                        }
+                    }
+
+                    // Mode B: Unspooled RAM ring streaming with smooth back-pressure
+                    streamCursor += static_cast<std::int64_t>(sz);
                     return pushProducedBytes(data, sz, myFetchGen);
                 },
                 isFetchAborted);
 
             if (aborted()) break;
 
+            // Flush any tail bytes written to spool before inspecting end state
+            if (cacheFp) {
+                flushSpoolNow();
+            }
+
             bool shouldBackoff = false;
+            int backoffMs = 150;
             {
-                std::lock_guard<std::mutex> lock(mutex_);
+                std::unique_lock<std::mutex> lock(mutex_);
                 if (closing_) break;
+                if (spoolActive_ && cacheFp) {
+                    spoolWritten_ = cacheWritten;
+                    spoolFlushed_ = cacheFlushed;
+                    dataCv_.notify_all();
+                }
                 if (seekRequested_ || activeFetchGen_.load(std::memory_order_acquire) != myFetchGen) {
                     continue; // Seek immediately restarts at new target
                 }
 
+                const std::int64_t downloadedEnd = (spoolActive_ && cacheFp) ? cacheWritten : winEnd_;
                 const bool reachedEnd =
-                    (totalSize_ > 0 && winEnd_ >= totalSize_) ||
-                    (expectedStreamEnd > 0 && winEnd_ >= expectedStreamEnd) ||
+                    hitRangeEof ||
+                    (totalSize_ > 0 && downloadedEnd >= totalSize_) ||
+                    (expectedStreamEnd > 0 && downloadedEnd >= expectedStreamEnd) ||
                     (headerAccepted && receivedAny && totalSize_ < 0 && resp.error.empty());
 
                 if (reachedEnd) {
-                    const std::int64_t finalSz = (totalSize_ > 0) ? totalSize_ : cacheWritten;
+                    if (hitRangeEof && totalSize_ < 0) totalSize_ = curOffset;
+                    const std::int64_t finalSz = (totalSize_ > 0) ? totalSize_ : downloadedEnd;
+                    if (cacheFp) finishSpoolWriter(finalSz);
                     eof_ = true;
+                    reachedContentEnd_ = true;
                     updateBufferPercentLocked();
                     setSpeedKBps(0);
                     setNetState(BgNetState::Streaming);
                     dataCv_.notify_all();
-                    finalizeCacheIfComplete(finalSz);
                     continue;
                 }
 
@@ -760,42 +1020,60 @@ private:
                     setSpeedKBps(0);
                     setNetState(BgNetState::NetError);
                     dataCv_.notify_all();
+                    lock.unlock();
                     abortCacheRecording();
                     continue;
                 }
 
-                // Premature drop (Wi-Fi blip, idle pause timeout, or Switch sleep/wake): auto-resume from winEnd_!
+                // Premature CDN drop (idle timeout, Wi-Fi blip, sleep/wake): resume seamlessly from downloadedEnd!
+                const std::int64_t availEnd = spoolActive_ ? std::max(winEnd_, spoolFlushed_) : winEnd_;
+                const std::int64_t ahead = availEnd - readPos_;
                 if (receivedAny) {
-                    consecutiveErrors = 1;
-                    setRetryCount(1);
+                    // Made real forward progress -> silent reconnect when buffer is healthy!
+                    consecutiveErrors = 0;
+                    setRetryCount(0);
                     setSpeedKBps(0);
-                    setNetState(BgNetState::Reconnecting);
+                    if (ahead < 16 * 1024) {
+                        setNetState(BgNetState::Reconnecting);
+                    }
+                    backoffMs = 150;
                     shouldBackoff = true;
                 } else {
                     ++consecutiveErrors;
                     setRetryCount(static_cast<std::uint8_t>(std::min(consecutiveErrors, 9)));
                     setSpeedKBps(0);
-                    if (consecutiveErrors > 3) {
+                    if (consecutiveErrors > 4) {
+                        char dbg[160];
+                        std::snprintf(dbg, sizeof(dbg), "drop off=%lld err=%s",
+                                      static_cast<long long>(curOffset), resp.error.c_str());
+                        logAudioDiag("producer_ioerr", dbg);
                         ioError_ = true;
                         setNetState(BgNetState::NetError);
                         dataCv_.notify_all();
+                        lock.unlock();
                         abortCacheRecording();
                         continue;
                     }
-                    setNetState(BgNetState::Reconnecting);
+                    if (ahead < 16 * 1024 || consecutiveErrors >= 2) {
+                        setNetState(BgNetState::Reconnecting);
+                    }
+                    backoffMs = 250 * consecutiveErrors;
                     shouldBackoff = true;
                 }
             }
 
             if (shouldBackoff) {
                 std::unique_lock<std::mutex> lock(mutex_);
-                spaceCv_.wait_for(lock, std::chrono::milliseconds(300 * consecutiveErrors));
+                spaceCv_.wait_for(lock, std::chrono::milliseconds(backoffMs));
             }
         }
 
-        if (!cacheCommitted) {
-            abortCacheRecording();
+        if (cacheFp) {
+            std::fclose(cacheFp);
+            cacheFp = nullptr;
         }
+        cacheStdioBuf.clear();
+        cacheStdioBuf.shrink_to_fit();
     }
 
     StreamInfo stream_;
@@ -816,12 +1094,24 @@ private:
     std::int64_t readPos_ = 0;
     std::int64_t totalSize_ = -1;
     bool eof_ = false;
+    bool reachedContentEnd_ = false;
     bool ioError_ = false;
     bool urlExpired_ = false;
     bool closing_ = false;
     bool seekRequested_ = false;
     std::int64_t seekTarget_ = 0;
     std::atomic<std::uint64_t> activeFetchGen_{0};
+
+    // Full-speed Spool-to-SD shared state (producer writes spoolWriteFp_, consumer reads spoolReadFp_)
+    bool spoolActive_ = false;
+    bool spoolComplete_ = false;
+    std::string spoolPath_;
+    std::int64_t spoolWritten_ = 0;
+    std::int64_t spoolFlushed_ = 0;
+    std::int64_t spoolFinalSize_ = 0;
+    std::atomic<bool> consumerWaitingForSpool_{false};
+    std::FILE* spoolReadFp_ = nullptr;
+    std::vector<char> spoolReadStdioBuf_;
 
 #if defined(__SWITCH__)
     pthread_t thread_{};
@@ -862,9 +1152,15 @@ std::size_t flacOnRead(void* pUserData, void* pBufferOut, std::size_t bytesToRea
     return static_cast<AsyncByteStream*>(pUserData)->read(pBufferOut, bytesToRead);
 }
 drflac_bool32 flacOnSeek(void* pUserData, int offset, drflac_seek_origin origin) {
+    auto* st = static_cast<AsyncByteStream*>(pUserData);
+    const std::int64_t tot = st->totalSize();
+    if (origin == DRFLAC_SEEK_SET && tot > 0 && static_cast<std::int64_t>(offset) >= tot) {
+        // Tell dr_flac immediately when probing beyond real EOF so binary search halves in 0ms!
+        return DRFLAC_FALSE;
+    }
     int whence = (origin == DRFLAC_SEEK_SET) ? SEEK_SET
         : (origin == DRFLAC_SEEK_CUR ? SEEK_CUR : SEEK_END);
-    return static_cast<AsyncByteStream*>(pUserData)->seek(offset, whence) ? DRFLAC_TRUE : DRFLAC_FALSE;
+    return st->seek(offset, whence) ? DRFLAC_TRUE : DRFLAC_FALSE;
 }
 drflac_bool32 flacOnTell(void* pUserData, drflac_int64* pCursor) {
     if (!pCursor) return DRFLAC_FALSE;
@@ -1052,13 +1348,27 @@ struct ActiveDecoder {
             kind = CodecKind::Mp3;
             sampleRate = static_cast<int>(mp3.sampleRate);
             channels = static_cast<int>(mp3.channels);
+            // Infer bitrate when stream metadata omitted it (e.g. Navidrome) so Range seek never computes 0!
+            if (knownBitrateKbps <= 32 && mp3.pData && mp3.dataSize >= 4) {
+                for (std::size_t k = 0; k + 4 <= mp3.dataSize; ++k) {
+                    if (drmp3_hdr_valid(mp3.pData + k)) {
+                        const int kbps = static_cast<int>(drmp3_hdr_bitrate_kbps(mp3.pData + k));
+                        if (kbps >= 32 && kbps <= 320) {
+                            knownBitrateKbps = kbps;
+                            break;
+                        }
+                    }
+                }
+            }
             if (!stream.isHttp()) {
                 totalSrcFrames = drmp3_get_pcm_frame_count(&mp3);
+            } else if (mp3.totalPCMFrameCount != DRMP3_UINT64_MAX && mp3.totalPCMFrameCount > 0) {
+                totalSrcFrames = mp3.totalPCMFrameCount;
             } else if (fallbackDurSec > 0.5) {
                 totalSrcFrames = static_cast<std::uint64_t>(fallbackDurSec * sampleRate);
-            } else if (stream.totalSize() > 0 && info.bitrateKbps > 0) {
+            } else if (stream.totalSize() > 0 && knownBitrateKbps > 0) {
                 const double estSec = (static_cast<double>(std::max<std::int64_t>(0, stream.totalSize() - mp3AudioStartOffset)) * 8.0) /
-                    (static_cast<double>(info.bitrateKbps) * 1000.0);
+                    (static_cast<double>(knownBitrateKbps) * 1000.0);
                 totalSrcFrames = static_cast<std::uint64_t>(estSec * sampleRate);
             }
             return true;
@@ -1089,36 +1399,54 @@ struct ActiveDecoder {
             targetSec = std::max(0.0, totalDur - 0.5);
         }
         const std::uint64_t targetFrame = static_cast<std::uint64_t>(targetSec * static_cast<double>(sampleRate));
+        std::uint64_t actualFrame = targetFrame;
         bool ok = false;
         if (kind == CodecKind::Mp3) {
-            if (stream.isHttp()) {
-                // O(1) instant byte-proportional Range seek for remote HTTP MP3s (avoids dr_mp3 brute-force scan!)
+            if (!stream.isHttp() || (stream.isFullySpooled() && mp3Bridge.baseOffset == 0)) {
+                ok = (drmp3_seek_to_pcm_frame(&mp3, targetFrame) == DRMP3_TRUE);
+            } else {
+                // O(1) instant byte-proportional Range seek for live remote HTTP MP3s (avoids dr_mp3 brute-force scan!)
                 const std::int64_t totalBytes = stream.totalSize();
                 std::int64_t targetByte = (targetSec <= 0.1) ? 0 : mp3AudioStartOffset;
                 if (targetSec > 0.1) {
                     const std::int64_t audioBytes = (totalBytes > mp3AudioStartOffset + 4096)
                         ? (totalBytes - mp3AudioStartOffset) : 0;
                     if (audioBytes > 4096 && totalDur > 1.0) {
-                        const double ratio = std::clamp(targetSec / totalDur, 0.0, 0.992);
+                        const double ratio = std::clamp(targetSec / totalDur, 0.0, 0.985);
                         targetByte = mp3AudioStartOffset + static_cast<std::int64_t>(ratio * static_cast<double>(audioBytes));
-                    } else if (knownBitrateKbps > 32) {
+                    } else {
+                        const int estKbps = (knownBitrateKbps > 32) ? knownBitrateKbps : 128;
                         targetByte = mp3AudioStartOffset +
-                            static_cast<std::int64_t>(targetSec * static_cast<double>(knownBitrateKbps) * 125.0);
-                        if (totalBytes > 4096) targetByte = std::min(targetByte, totalBytes - 4096);
+                            static_cast<std::int64_t>(targetSec * static_cast<double>(estKbps) * 125.0);
+                        if (totalBytes > 16384) targetByte = std::min(targetByte, totalBytes - 16384);
                     }
                 }
-                drmp3_uninit(&mp3);
-                std::memset(&mp3, 0, sizeof(mp3));
-                mp3Bridge.stream = &stream;
-                mp3Bridge.baseOffset = targetByte;
-                if (stream.seek(targetByte, SEEK_SET) &&
-                    drmp3_init(&mp3, &mp3OnRead, &mp3OnSeek, &mp3OnTell, nullptr, &mp3Bridge, nullptr) &&
-                    mp3.sampleRate > 0 && mp3.channels > 0) {
-                    sampleRate = static_cast<int>(mp3.sampleRate);
-                    channels = static_cast<int>(mp3.channels);
-                    ok = true;
-                } else {
-                    // Fallback cleanly to start of stream if targetByte failed to sync
+                auto trySyncAt = [&](std::int64_t byteOff) -> bool {
+                    drmp3_uninit(&mp3);
+                    std::memset(&mp3, 0, sizeof(mp3));
+                    mp3Bridge.stream = &stream;
+                    mp3Bridge.baseOffset = byteOff;
+                    if (stream.seek(byteOff, SEEK_SET) &&
+                        drmp3_init(&mp3, &mp3OnRead, &mp3OnSeek, &mp3OnTell, nullptr, &mp3Bridge, nullptr) &&
+                        mp3.sampleRate > 0 && mp3.channels > 0) {
+                        sampleRate = static_cast<int>(mp3.sampleRate);
+                        channels = static_cast<int>(mp3.channels);
+                        return true;
+                    }
+                    return false;
+                };
+                ok = trySyncAt(targetByte);
+                // If targetByte landed too close to EOF to match 10 sync frames, step back 32 KiB once
+                if (!ok && !stream.hadIoError() && !stream.hadUrlExpired() &&
+                    targetByte > mp3AudioStartOffset + 32768) {
+                    ok = trySyncAt(targetByte - 32768);
+                }
+                if (!ok) {
+                    // If seek failed because of a network/URL error, DO NOT silently restart from 00:00!
+                    if (stream.hadIoError() || stream.hadUrlExpired() || stream.aborted()) {
+                        return false;
+                    }
+                    // Otherwise (truly unseekable stream), recover decoder cleanly at 0
                     mp3Bridge.baseOffset = 0;
                     stream.seek(0, SEEK_SET);
                     std::memset(&mp3, 0, sizeof(mp3));
@@ -1129,18 +1457,51 @@ struct ActiveDecoder {
                     }
                     return false;
                 }
-            } else {
-                ok = (drmp3_seek_to_pcm_frame(&mp3, targetFrame) == DRMP3_TRUE);
             }
         } else if (kind == CodecKind::Flac && flac) {
-            ok = (drflac_seek_to_pcm_frame(flac, targetFrame) == DRFLAC_TRUE);
+            if (!stream.isHttp() || stream.isFullySpooled() ||
+                (flac->pSeekpoints != nullptr && flac->seekpointCount > 0)) {
+                ok = (drflac_seek_to_pcm_frame(flac, targetFrame) == DRFLAC_TRUE);
+                if (ok) actualFrame = flac->currentPCMFrame;
+            } else if (stream.totalSize() > static_cast<std::int64_t>(flac->firstFLACFramePosInBytes) + 4096 &&
+                       totalSrcFrames > 0) {
+                // Fast O(1..2) bounded HTTP FLAC seek using real Content-Length (eliminates 10-step TLS binary search!)
+                const drflac_uint64 lo = flac->firstFLACFramePosInBytes;
+                const drflac_uint64 hi = static_cast<drflac_uint64>(stream.totalSize() - 1);
+                const double ratio = std::clamp(
+                    static_cast<double>(targetFrame) / static_cast<double>(totalSrcFrames), 0.0, 0.988);
+                const drflac_uint64 estByte = lo + static_cast<drflac_uint64>(ratio * static_cast<double>(hi - lo));
+                drflac_uint64 landed = lo;
+                if (drflac__seek_to_approximate_flac_frame_to_byte(flac, estByte, lo, hi, &landed) == DRFLAC_TRUE) {
+                    // Optional single refinement step if landed > 5 seconds away from target
+                    const std::int64_t diffFrames = static_cast<std::int64_t>(targetFrame) -
+                                                    static_cast<std::int64_t>(flac->currentPCMFrame);
+                    if (std::llabs(diffFrames) > static_cast<std::int64_t>(sampleRate) * 5 &&
+                        flac->currentPCMFrame > 0 && landed > lo) {
+                        const double bytesPerFrame = static_cast<double>(landed - lo) /
+                                                     static_cast<double>(flac->currentPCMFrame);
+                        const double refined = static_cast<double>(lo) + bytesPerFrame * static_cast<double>(targetFrame);
+                        const drflac_uint64 refByte = std::clamp<drflac_uint64>(
+                            static_cast<drflac_uint64>(std::max(0.0, refined)), lo, hi);
+                        drflac_uint64 landed2 = landed;
+                        if (drflac__seek_to_approximate_flac_frame_to_byte(flac, refByte, lo, hi, &landed2) == DRFLAC_TRUE) {
+                            landed = landed2;
+                        }
+                    }
+                    actualFrame = flac->currentPCMFrame;
+                    ok = true;
+                }
+            } else {
+                ok = (drflac_seek_to_pcm_frame(flac, targetFrame) == DRFLAC_TRUE);
+                if (ok) actualFrame = flac->currentPCMFrame;
+            }
         } else if (kind == CodecKind::Wav) {
             ok = (drwav_seek_to_pcm_frame(&wav, targetFrame) == DRWAV_TRUE);
         } else if (kind == CodecKind::Ogg && vorbis) {
             ok = (stb_vorbis_seek(vorbis, static_cast<unsigned int>(targetFrame)) != 0);
         }
         if (ok) {
-            decodedSrcFrames = targetFrame;
+            decodedSrcFrames = actualFrame;
             srcChunkFrames = 0;
             srcCursor = 0.0;
         }
@@ -1308,6 +1669,7 @@ void BgAudioEngine::playStream(
     bufferPercent_.store(0, std::memory_order_release);
     retryCount_.store(0, std::memory_order_release);
     netSpeedKBps_.store(0, std::memory_order_release);
+    healthyPlayMs_.store(0, std::memory_order_release);
     state_.store(BgPlayState::Loading, std::memory_order_release);
     cmdCv_.notify_all();
 }
@@ -1326,6 +1688,7 @@ void BgAudioEngine::stop() {
     bufferPercent_.store(0, std::memory_order_release);
     retryCount_.store(0, std::memory_order_release);
     netSpeedKBps_.store(0, std::memory_order_release);
+    healthyPlayMs_.store(0, std::memory_order_release);
     state_.store(BgPlayState::Idle, std::memory_order_release);
     cmdCv_.notify_all();
 }
@@ -1615,20 +1978,36 @@ void BgAudioEngine::playbackThreadMain() {
                 const double dur = decoder->durationSec(openDur);
                 durationSec_.store(dur, std::memory_order_release);
                 clockFloorSec = 0.0;
+                bool resumeSeekNetFailed = false;
                 if (openStartPos > 0.25) {
                     const double startTarget = (dur > 1.0) ? std::min(openStartPos, dur - 0.5) : openStartPos;
                     if (decoder->seekToSec(startTarget)) {
                         clockFloorSec = decoder->positionSec();
+                    } else if (decoder->stream.hadIoError() || decoder->stream.hadUrlExpired()) {
+                        urlExpired = decoder->stream.hadUrlExpired();
+                        err = urlExpired ? "音频直链已过期" : "断点定位重连失败";
+                        resumeSeekNetFailed = true;
                     }
                 }
-                positionSec_.store(clockFloorSec, std::memory_order_release);
-                state_.store(paused_.load(std::memory_order_acquire) ? BgPlayState::Paused : BgPlayState::Playing,
-                             std::memory_order_release);
-            } else {
+                if (resumeSeekNetFailed) {
+                    decoder->close();
+                    opened = false;
+                } else {
+                    healthyPlayMs_.store(0, std::memory_order_release);
+                    positionSec_.store(clockFloorSec, std::memory_order_release);
+                    state_.store(paused_.load(std::memory_order_acquire) ? BgPlayState::Paused : BgPlayState::Playing,
+                                 std::memory_order_release);
+                }
+            }
+            if (!opened) {
                 if (generation_.load(std::memory_order_acquire) == myGen && !quitting_.load(std::memory_order_acquire)) {
                     {
                         std::lock_guard<std::mutex> el(errMutex_);
                         lastError_ = err;
+                    }
+                    // Preserve openStartPos so manual A-retry resumes at exact position instead of 00:00!
+                    if (openStartPos > 0.25) {
+                        positionSec_.store(openStartPos, std::memory_order_release);
                     }
                     netState_.store(BgNetState::NetError, std::memory_order_release);
                     netSpeedKBps_.store(0, std::memory_order_release);
@@ -1692,13 +2071,19 @@ void BgAudioEngine::playbackThreadMain() {
             const bool interrupted = decoder->stream.aborted();
             const bool hadIoErr = decoder->stream.hadIoError();
             const bool urlExp = decoder->stream.hadUrlExpired();
+            const bool trueEof = decoder->stream.reachedContentEnd();
             const bool wasHttp = decoder->stream.isHttp();
             const double curPos = positionSec_.load(std::memory_order_acquire);
             const double totalDur = durationSec_.load(std::memory_order_acquire);
-            const bool prematureHttpEnd = wasHttp && totalDur > 12.0 && curPos > 1.0 && (curPos < totalDur - 4.0);
+            // NEVER treat a clean Content-Length EOF (e.g. 30s/60s trial or VBR duration drift) as a network crash!
+            const bool prematureHttpEnd = wasHttp && !trueEof && totalDur > 12.0 && curPos > 1.0 && (curPos < totalDur - 4.0);
             decoder->close();
             if (!interrupted && !quitting_.load(std::memory_order_acquire)) {
                 if (hadIoErr || urlExp || prematureHttpEnd) {
+                    char dbg[160];
+                    std::snprintf(dbg, sizeof(dbg), "pos=%.1f/%.1f io=%d exp=%d eof=%d",
+                                  curPos, totalDur, hadIoErr ? 1 : 0, urlExp ? 1 : 0, trueEof ? 1 : 0);
+                    logAudioDiag("recover", dbg);
                     {
                         std::lock_guard<std::mutex> el(errMutex_);
                         lastError_ = urlExp ? "音频直链已过期，正在刷新" : "网络连接中断，尝试断点续播";
@@ -1723,6 +2108,13 @@ void BgAudioEngine::playbackThreadMain() {
                 }
             }
             continue;
+        }
+
+        if (got >= kAudOutFrames / 2) {
+            const std::uint32_t prevMs = healthyPlayMs_.load(std::memory_order_relaxed);
+            if (prevMs < 600000u) {
+                healthyPlayMs_.store(prevMs + 85u, std::memory_order_release);
+            }
         }
 
         if (got < kAudOutFrames) {

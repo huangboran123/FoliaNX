@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <mutex>
 #include <sstream>
+#include <vector>
 
 #if defined(FOLIANX_HAS_CURL)
 #include <curl/curl.h>
@@ -118,7 +120,13 @@ public:
         curl_global_init(CURL_GLOBAL_DEFAULT);
     }
 
-    ~CurlHttpClient() override = default;
+    ~CurlHttpClient() override {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        for (CURL* h : handlePool_) {
+            if (h) curl_easy_cleanup(h);
+        }
+        handlePool_.clear();
+    }
 
     HttpResponse send(const HttpRequest& request) override {
         return perform(request, nullptr);
@@ -131,11 +139,35 @@ public:
     }
 
 private:
+    CURL* acquireHandle() {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        if (!handlePool_.empty()) {
+            CURL* h = handlePool_.back();
+            handlePool_.pop_back();
+            curl_easy_reset(h);
+            return h;
+        }
+        return curl_easy_init();
+    }
+
+    void releaseHandle(CURL* h, bool healthy) {
+        if (!h) return;
+        if (healthy) {
+            std::lock_guard<std::mutex> lock(poolMutex_);
+            if (handlePool_.size() < 4) {
+                curl_easy_reset(h);
+                handlePool_.push_back(h);
+                return;
+            }
+        }
+        curl_easy_cleanup(h);
+    }
+
     HttpResponse perform(
         const HttpRequest& request,
         std::function<bool(const std::uint8_t*, std::size_t)>* onChunk) {
         HttpResponse resp;
-        CURL* curl = curl_easy_init();
+        CURL* curl = acquireHandle();
         if (!curl) {
             resp.error = "curl_easy_init failed";
             return resp;
@@ -143,11 +175,13 @@ private:
 
         curl_slist* headerList = nullptr;
         bool hasUserAgent = false;
+        bool hasRange = false;
         for (const auto& [k, v] : request.headers) {
             std::string lk = k;
             std::transform(lk.begin(), lk.end(), lk.begin(),
                            [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
             if (lk == "user-agent") hasUserAgent = true;
+            if (lk == "range") hasRange = true;
             std::string entry = k + ": " + v;
             headerList = curl_slist_append(headerList, entry.c_str());
         }
@@ -173,9 +207,13 @@ private:
         curl_easy_setopt(curl, CURLOPT_HEADERDATA, &resp);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(request.timeoutMs));
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(std::min(request.timeoutMs, 8000)));
+        curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, request.followRedirects ? 1L : 0L);
         curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 8L);
-        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
+        // Never send Accept-Encoding: gzip on Range audio requests (can strip Content-Range on CDNs/proxies)
+        if (!hasRange) {
+            curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
+        }
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
@@ -208,9 +246,12 @@ private:
         }
 
         if (headerList) curl_slist_free_all(headerList);
-        curl_easy_cleanup(curl);
+        releaseHandle(curl, code == CURLE_OK);
         return resp;
     }
+
+    std::mutex poolMutex_;
+    std::vector<CURL*> handlePool_;
 };
 
 } // namespace

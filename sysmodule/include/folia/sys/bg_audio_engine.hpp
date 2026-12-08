@@ -71,6 +71,7 @@ public:
     std::uint8_t bufferPercent() const { return bufferPercent_.load(std::memory_order_acquire); }
     std::uint8_t retryCount() const { return retryCount_.load(std::memory_order_acquire); }
     std::uint16_t netSpeedKBps() const { return netSpeedKBps_.load(std::memory_order_acquire); }
+    std::uint32_t healthyPlayMs() const { return healthyPlayMs_.load(std::memory_order_acquire); }
     double currentTimeSec() const { return positionSec_.load(std::memory_order_acquire); }
     double durationSec() const { return durationSec_.load(std::memory_order_acquire); }
     std::string lastError() const;
@@ -96,6 +97,7 @@ private:
     std::atomic<std::uint8_t> bufferPercent_{0};
     std::atomic<std::uint8_t> retryCount_{0};
     std::atomic<std::uint16_t> netSpeedKBps_{0};
+    std::atomic<std::uint32_t> healthyPlayMs_{0};
 
     std::atomic<double> positionSec_{0.0};
     std::atomic<double> durationSec_{0.0};

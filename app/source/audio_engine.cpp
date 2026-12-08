@@ -54,7 +54,9 @@ struct HttpRangeAvio {
     std::vector<std::uint8_t> cache;
     bool ioError = false;
     bool urlExpired = false;
-    static constexpr std::size_t kChunkBytes = 256 * 1024;
+    bool reachedEof = false;
+    StereoRingBuffer* ring = nullptr;
+    static constexpr std::size_t kChunkBytes = 512 * 1024;
 
     // Optional sequential disk cache recorder (0 -> EOF)
     std::FILE* cacheFp = nullptr;
@@ -142,15 +144,21 @@ struct HttpRangeAvio {
         if (!http || isAborted()) return false;
         ioError = false;
         urlExpired = false;
+        reachedEof = false;
 
-        constexpr int kMaxAttempts = 3;
+        const bool ringHealthy = (ring && ring->availableReadFrames() >= 19200); // >= 400ms audio buffered
+        constexpr int kMaxAttempts = 4;
+        int authFailCount = 0;
         for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
             if (isAborted()) return false;
             if (netState) {
-                netState->store(
-                    attempt > 0 ? BgNetState::Reconnecting
-                                : (offset == 0 ? BgNetState::Connecting : BgNetState::Buffering),
-                    std::memory_order_release);
+                if (attempt > 0 && (!ringHealthy || attempt >= 2)) {
+                    netState->store(BgNetState::Reconnecting, std::memory_order_release);
+                } else if (offset == 0 && !ringHealthy) {
+                    netState->store(BgNetState::Connecting, std::memory_order_release);
+                } else if (!ringHealthy) {
+                    netState->store(BgNetState::Buffering, std::memory_order_release);
+                }
             }
             if (retryCount) {
                 retryCount->store(static_cast<std::uint8_t>(attempt), std::memory_order_release);
@@ -159,18 +167,35 @@ struct HttpRangeAvio {
             HttpRequest req;
             req.method = "GET";
             req.url = stream.url;
-            req.timeoutMs = 12000;
+            req.timeoutMs = 15000;
             for (const auto& [k, v] : stream.headers) req.headers[k] = v;
 
             std::int64_t endByte = offset + static_cast<std::int64_t>(kChunkBytes) - 1;
             if (totalSize > 0 && endByte >= totalSize) endByte = totalSize - 1;
+            if (totalSize > 0 && offset >= totalSize) {
+                reachedEof = true;
+                return false;
+            }
             req.headers["Range"] = "bytes=" + std::to_string(offset) + "-" + std::to_string(endByte);
 
             const auto t0 = std::chrono::steady_clock::now();
             auto resp = http->send(req);
             if (isAborted()) return false;
 
+            if (resp.statusCode == 416 && offset > 0) {
+                // Clean EOF at Range boundary
+                if (totalSize < 0) totalSize = offset;
+                reachedEof = true;
+                return false;
+            }
+
             if (resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode == 410) {
+                ++authFailCount;
+                // Retry once on transient CDN 403 rate-limit before declaring URL expired
+                if (resp.statusCode == 403 && authFailCount == 1 && attempt + 1 < kMaxAttempts) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                    continue;
+                }
                 urlExpired = true;
                 ioError = true;
                 if (netSpeedKBps) netSpeedKBps->store(0, std::memory_order_release);
@@ -178,7 +203,8 @@ struct HttpRangeAvio {
                 return false;
             }
 
-            if ((resp.statusCode == 206 || resp.statusCode == 200) && !resp.body.empty()) {
+            // CRITICAL: strictly require resp.error.empty() so truncated/timed-out chunks are NEVER fed to FFmpeg!
+            if (resp.error.empty() && (resp.statusCode == 206 || resp.statusCode == 200) && !resp.body.empty()) {
                 const auto elapsedMs = std::max<std::int64_t>(
                     1, std::chrono::duration_cast<std::chrono::milliseconds>(
                            std::chrono::steady_clock::now() - t0).count());
@@ -203,6 +229,10 @@ struct HttpRangeAvio {
                     cache.assign(resp.body.begin(), resp.body.end());
                     recordSequentialChunk(0, cache.data(), cache.size());
                     if (netState) netState->store(BgNetState::Streaming, std::memory_order_release);
+                    if (offset >= totalSize) {
+                        reachedEof = true;
+                        return false;
+                    }
                     return !cache.empty();
                 }
 
@@ -215,7 +245,7 @@ struct HttpRangeAvio {
 
             if (netSpeedKBps) netSpeedKBps->store(0, std::memory_order_release);
             if (attempt + 1 < kMaxAttempts) {
-                for (int s = 0; s < (attempt + 1) * 4; ++s) {
+                for (int s = 0; s < (attempt + 1) * 3; ++s) {
                     if (isAborted()) return false;
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
@@ -242,6 +272,7 @@ struct HttpRangeAvio {
             self->readPos < self->cacheStart + static_cast<std::int64_t>(self->cache.size());
         if (!inCache) {
             if (!self->fetchChunkAt(self->readPos)) {
+                if (self->reachedEof) return AVERROR_EOF;
                 return self->isAborted() ? AVERROR_EXIT : AVERROR(EIO);
             }
         }
@@ -376,6 +407,7 @@ void AudioEngine::playStream(
     bufferPercent_.store(0, std::memory_order_release);
     retryCount_.store(0, std::memory_order_release);
     netSpeedKBps_.store(0, std::memory_order_release);
+    healthyPlayMs_.store(0, std::memory_order_release);
     state_.store(PlaybackState::Loading, std::memory_order_release);
     cmdCv_.notify_all();
 }
@@ -393,6 +425,7 @@ void AudioEngine::stop() {
     bufferPercent_.store(0, std::memory_order_release);
     retryCount_.store(0, std::memory_order_release);
     netSpeedKBps_.store(0, std::memory_order_release);
+    healthyPlayMs_.store(0, std::memory_order_release);
     state_.store(PlaybackState::Idle, std::memory_order_release);
     cmdCv_.notify_all();
 }
@@ -516,6 +549,7 @@ void AudioEngine::decodeThreadMain() {
             httpReader->netState = &netState_;
             httpReader->retryCount = &retryCount_;
             httpReader->netSpeedKBps = &netSpeedKBps_;
+            httpReader->ring = &ring_;
 
             // Prefetch initial block to warm up header & size
             if (!httpReader->fetchChunkAt(0)) {
@@ -613,12 +647,29 @@ void AudioEngine::decodeThreadMain() {
         durationSec_.store(std::max(0.0, dur), std::memory_order_release);
         if (startPosSec > 0.25 && st->time_base.den > 0) {
             const double safeTarget = (dur > 1.0) ? std::min(startPosSec, dur - 0.5) : startPosSec;
-            const std::int64_t ts = static_cast<std::int64_t>(safeTarget / av_q2d(st->time_base));
-            if (av_seek_frame(fmtCtx, audioStreamIdx, ts, AVSEEK_FLAG_BACKWARD) >= 0) {
+            const std::int64_t baseTs = (st->start_time != AV_NOPTS_VALUE) ? st->start_time : 0;
+            const std::int64_t ts = baseTs + static_cast<std::int64_t>(safeTarget / av_q2d(st->time_base));
+            bool seekOk = (av_seek_frame(fmtCtx, audioStreamIdx, ts, AVSEEK_FLAG_BACKWARD) >= 0);
+            if (!seekOk && httpReader && !httpReader->ioError && !httpReader->urlExpired &&
+                httpReader->totalSize > 4096 && dur > 1.0) {
+                const double ratio = std::clamp(safeTarget / dur, 0.0, 0.985);
+                const std::int64_t bytePos = static_cast<std::int64_t>(ratio * static_cast<double>(httpReader->totalSize));
+                seekOk = (av_seek_frame(fmtCtx, audioStreamIdx, bytePos, AVSEEK_FLAG_BYTE) >= 0);
+            }
+            if (seekOk) {
                 avcodec_flush_buffers(codecCtx);
                 baseClockSec_.store(safeTarget, std::memory_order_release);
+            } else if (httpReader && (httpReader->ioError || httpReader->urlExpired)) {
+                urlExpiredOut = httpReader->urlExpired;
+                std::lock_guard<std::mutex> el(errMutex_);
+                lastError_ = urlExpiredOut ? "音频直链已过期" : "断点定位重连失败";
+                closeDecoder();
+                return false;
+            } else {
+                baseClockSec_.store(0.0, std::memory_order_release);
             }
         }
+        healthyPlayMs_.store(0, std::memory_order_release);
         state_.store(paused_.load(std::memory_order_acquire) ? PlaybackState::Paused : PlaybackState::Playing,
                      std::memory_order_release);
         return true;
@@ -692,7 +743,8 @@ void AudioEngine::decodeThreadMain() {
 
         if (doSeek) {
             AVStream* st = fmtCtx->streams[audioStreamIdx];
-            std::int64_t ts = static_cast<std::int64_t>(seekSec / av_q2d(st->time_base));
+            const std::int64_t baseTs = (st->start_time != AV_NOPTS_VALUE) ? st->start_time : 0;
+            std::int64_t ts = baseTs + static_cast<std::int64_t>(seekSec / av_q2d(st->time_base));
             if (av_seek_frame(fmtCtx, audioStreamIdx, ts, AVSEEK_FLAG_BACKWARD) >= 0) {
                 avcodec_flush_buffers(codecCtx);
                 ring_.clear();
@@ -930,6 +982,10 @@ void AudioEngine::outputThreadMain() {
                     audrvVoiceAddWaveBuf(&drv, 0, &waveBufs[i]);
                     if (got > 0) {
                         playedFrames_.fetch_add(got, std::memory_order_release);
+                        const std::uint32_t prevMs = healthyPlayMs_.load(std::memory_order_relaxed);
+                        if (prevMs < 600000u) {
+                            healthyPlayMs_.store(prevMs + 21u, std::memory_order_release);
+                        }
                     }
                 }
             }

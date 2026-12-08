@@ -1136,6 +1136,11 @@ void FoliaAppController::playQueue(const std::vector<Track>& tracks, int startIn
             togglePause();
             return;
         }
+        if (hasNetErr) {
+            // Clicked the same failed track -> resume at frozen position instead of restarting from 00:00!
+            togglePause();
+            return;
+        }
     }
 
     if (bgConnected_) {
@@ -1180,6 +1185,7 @@ void FoliaAppController::playQueue(const std::vector<Track>& tracks, int startIn
         queueIndex_ = idx;
         target = queue_[idx];
         fgRecoverAttempts_ = 0;
+        fgLastResumePosSec_ = 0.0;
         statusBanner_ = "正在解析音源: " + target.title;
         gen = playGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
@@ -1223,6 +1229,7 @@ void FoliaAppController::nextTrack() {
         }
         next = queue_[queueIndex_];
         fgRecoverAttempts_ = 0;
+        fgLastResumePosSec_ = 0.0;
         statusBanner_ = "正在切歌: " + next.title;
         gen = playGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
@@ -1245,6 +1252,7 @@ void FoliaAppController::prevTrack() {
         queueIndex_ = (queueIndex_ - 1 + static_cast<int>(queue_.size())) % static_cast<int>(queue_.size());
         prev = queue_[queueIndex_];
         fgRecoverAttempts_ = 0;
+        fgLastResumePosSec_ = 0.0;
         statusBanner_ = "正在切歌: " + prev.title;
         gen = playGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
@@ -1262,7 +1270,12 @@ void FoliaAppController::togglePause() {
     const PlaybackState st = audio_.state();
     if (st == PlaybackState::Error ||
         (st == PlaybackState::Paused && audio_.netState() == BgNetState::NetError)) {
-        recoverForegroundTrackAt(audio_.currentTimeSec(), false, true);
+        double p = audio_.currentTimeSec();
+        if (p <= 0.5) {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            p = fgLastResumePosSec_;
+        }
+        recoverForegroundTrackAt(p, false, true);
         return;
     }
     audio_.togglePause();
@@ -1274,6 +1287,10 @@ void FoliaAppController::seekRelative(double deltaSec) {
 
 void FoliaAppController::seekAbsolute(double targetSec) {
     const double clamped = std::max(0.0, targetSec);
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        fgLastResumePosSec_ = clamped;
+    }
     if (bgConnected_) {
         if (bgClient_.seekSeconds(clamped)) {
             bgSmoothPosSec_ = clamped;
@@ -1337,35 +1354,45 @@ void FoliaAppController::fetchCoverAndLyricsWorker(Track track, std::uint64_t pl
 void FoliaAppController::recoverForegroundTrackAt(double resumePosSec, bool urlExpired, bool manualTrigger) {
     Track cur;
     std::uint64_t gen = 0;
+    double safePos = std::max(0.0, resumePosSec);
+    int attemptNum = 0;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         if (queue_.empty() || queueIndex_ < 0 || queueIndex_ >= static_cast<int>(queue_.size())) {
             return;
         }
-        if (manualTrigger) {
+        if (manualTrigger || audio_.healthyPlayMs() >= 8000u) {
             fgRecoverAttempts_ = 0;
-        } else {
-            if (fgRecoverAttempts_ >= 2) {
+        }
+        if (!manualTrigger) {
+            if (fgRecoverAttempts_ >= 3) {
+                if (safePos > 0.5) fgLastResumePosSec_ = safePos;
                 statusBanner_ = "网络异常 · 点击播放重试";
                 audio_.setNetState(BgNetState::NetError);
                 return;
             }
             ++fgRecoverAttempts_;
         }
+        attemptNum = fgRecoverAttempts_;
+        if (safePos > 0.5) {
+            fgLastResumePosSec_ = safePos;
+        } else if (fgLastResumePosSec_ > 0.5) {
+            safePos = fgLastResumePosSec_;
+        }
         cur = queue_[queueIndex_];
-        statusBanner_ = urlExpired ? "直链已过期，正在刷新续播..." : "网络波动，正在断点续播...";
+        statusBanner_ = urlExpired ? "直链已过期，正在刷新续播..." : "正在重连续播...";
         gen = playGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
     audio_.setNetState(urlExpired ? BgNetState::RefreshingUrl : BgNetState::Reconnecting);
-    const double safePos = std::max(0.0, resumePosSec);
-    playWorker_.post([this, cur, gen, safePos, manualTrigger]() {
+    playWorker_.post([this, cur, gen, safePos, urlExpired, manualTrigger, attemptNum]() {
         if (!manualTrigger) {
-            for (int i = 0; i < 12; ++i) {
+            const int waitSteps = std::clamp(attemptNum * 8, 8, 24);
+            for (int i = 0; i < waitSteps; ++i) {
                 if (playGeneration_.load(std::memory_order_acquire) != gen) return;
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
         }
-        startPlaybackWorker(cur, gen, safePos, true);
+        startPlaybackWorker(cur, gen, safePos, true, urlExpired);
     }, true);
 }
 
@@ -1373,38 +1400,40 @@ void FoliaAppController::startPlaybackWorker(
     Track track,
     std::uint64_t playGen,
     double startPosSec,
-    bool isRecovery) {
+    bool isRecovery,
+    bool urlExpired) {
     auto isStale = [&]() {
         return playGeneration_.load(std::memory_order_acquire) != playGen;
     };
 
-    // Standalone foreground mode: check shared disk cache before hitting network API!
+    // Standalone foreground mode: check shared disk cache before hitting network API (even on recovery!)
     std::string cacheKey;
     if (track.source != SourceId::Local) {
         ensureLocalCacheInitialized();
         cacheKey = AudioCacheManager::makeKey(track.source, track.id, preferredQuality_);
         localCache_.setActiveKey(cacheKey);
-        if (!isRecovery) {
-            if (auto cachedPath = localCache_.lookupAndTouch(cacheKey)) {
-                if (isStale()) return;
-                StreamInfo cachedStream;
-                cachedStream.url = *cachedPath;
-                cachedStream.actualQuality = preferredQuality_;
-                {
-                    std::lock_guard<std::mutex> lock(stateMutex_);
-                    currentStream_ = cachedStream;
-                    currentLyrics_ = LyricDocument{};
-                    currentLyrics_.sourceLabel = "歌词匹配中...";
-                    statusBanner_ = std::string(sourceDisplayName(track.source)) + " · 缓存直播";
-                }
-                StreamCacheOptions cacheOpt;
-                cacheOpt.isCachedLocal = true;
-                audio_.playStream(cachedStream, track.durationSec, startPosSec, cacheOpt);
-                fetchCoverAndLyricsWorker(std::move(track), playGen);
-                return;
+        if (auto cachedPath = localCache_.lookupAndTouch(cacheKey)) {
+            if (isStale()) return;
+            StreamInfo cachedStream;
+            cachedStream.url = *cachedPath;
+            cachedStream.actualQuality = preferredQuality_;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                currentStream_ = cachedStream;
+                currentLyrics_ = LyricDocument{};
+                currentLyrics_.sourceLabel = "歌词匹配中...";
+                statusBanner_ = std::string(sourceDisplayName(track.source)) + " · 缓存直播";
             }
+            StreamCacheOptions cacheOpt;
+            cacheOpt.isCachedLocal = true;
+            audio_.playStream(cachedStream, track.durationSec, startPosSec, cacheOpt);
+            fetchCoverAndLyricsWorker(std::move(track), playGen);
+            return;
         }
-        audio_.setNetState(isRecovery ? BgNetState::RefreshingUrl : BgNetState::ResolvingUrl);
+        // Only show RefreshingUrl ("直链已过期 · 刷新续播中") when HTTP 401/403/410 actually occurred!
+        audio_.setNetState(isRecovery
+            ? (urlExpired ? BgNetState::RefreshingUrl : BgNetState::Reconnecting)
+            : BgNetState::ResolvingUrl);
     } else if (localCacheInited_.load(std::memory_order_acquire)) {
         localCache_.setActiveKey({});
     }

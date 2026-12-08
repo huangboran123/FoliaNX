@@ -222,7 +222,12 @@ public:
     const AudioEngine& audio() const { return audio_; }
 
 private:
-    void startPlaybackWorker(Track track, std::uint64_t playGen, double startPosSec = 0.0, bool isRecovery = false);
+    void startPlaybackWorker(
+        Track track,
+        std::uint64_t playGen,
+        double startPosSec = 0.0,
+        bool isRecovery = false,
+        bool urlExpired = false);
     void recoverForegroundTrackAt(double resumePosSec, bool urlExpired, bool manualTrigger);
     void ensureLocalCacheInitialized();
     void fetchCoverAndLyricsWorker(Track track, std::uint64_t playGen);
@@ -259,6 +264,7 @@ private:
     std::uint32_t bgLastBeatCount_ = 0;
     std::uint32_t cacheLimitMb_ = 512;
     int fgRecoverAttempts_ = 0;
+    double fgLastResumePosSec_ = 0.0;
 
     // UI state (main thread)
     AppSurface surface_ = AppSurface::Home;

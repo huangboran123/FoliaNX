@@ -1609,8 +1609,8 @@ void LyricStageRenderer::draw(
                 dotCol = nvgRGB(245, 180, 66);
             } else if (ns == BgNetState::Reconnecting) {
                 char b[64];
-                if (retry > 0) std::snprintf(b, sizeof(b), "网络波动重连中 (%u/3)", retry);
-                else std::snprintf(b, sizeof(b), "网络波动重连中...");
+                if (retry > 0) std::snprintf(b, sizeof(b), "正在重连续播 (%u/4)", std::min<unsigned>(retry, 4u));
+                else std::snprintf(b, sizeof(b), "正在重连续播...");
                 netTxt = b;
                 dotCol = nvgRGB(251, 146, 60);
             } else if (ns == BgNetState::RefreshingUrl) {

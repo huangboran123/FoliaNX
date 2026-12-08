@@ -789,7 +789,7 @@ public:
                 metaCol = Color{0xF, 0xA, 0x4, 0xF};
             } else if (nst == folia::BgNetState::Reconnecting) {
                 char rb[32];
-                if (st.retryCount > 0) std::snprintf(rb, sizeof(rb), "重连中(%u/3)", st.retryCount);
+                if (st.retryCount > 0) std::snprintf(rb, sizeof(rb), "重连中(%u/4)", std::min<unsigned>(st.retryCount, 4u));
                 else std::snprintf(rb, sizeof(rb), "重连中...");
                 stateLabel = rb;
                 metaCol = Color{0xF, 0xA, 0x4, 0xF};

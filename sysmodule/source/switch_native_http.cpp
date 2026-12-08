@@ -104,6 +104,19 @@ ParsedUrl parseUrl(const std::string& url) {
     return out;
 }
 
+void logHttpDiag(const char* tag, const char* msg) {
+    std::FILE* fp = std::fopen("sdmc:/switch/FoliaNX/sys_diag.log", "ab");
+    if (!fp) return;
+    std::fseek(fp, 0, SEEK_END);
+    if (std::ftell(fp) > 32768) {
+        std::fclose(fp);
+        fp = std::fopen("sdmc:/switch/FoliaNX/sys_diag.log", "wb");
+        if (!fp) return;
+    }
+    std::fprintf(fp, "[http:%s] %s\n", tag ? tag : "?", msg ? msg : "unknown");
+    std::fclose(fp);
+}
+
 std::string resolveRedirectUrl(const ParsedUrl& base, const std::string& location) {
     if (location.rfind("http://", 0) == 0 || location.rfind("https://", 0) == 0) {
         return location;
@@ -165,8 +178,9 @@ bool SwitchNativeHttpClient::ensureNetworkReady() {
 
     if (R_SUCCEEDED(sslInitialize(4))) {
         impl_->sslInitialized = true;
-        // Prefer TLS 1.0..1.3 on HOS 11.0.0+, fall back to Auto (TLS 1.0..1.2) on older firmware
-        Result rc = sslCreateContext(&impl_->sslCtx, SslVersion_Auto | SslVersion_TlsV13);
+        // Prefer TLS 1.2..1.3 on HOS 11.0.0+ (do NOT combine Auto with explicit TlsV13 bitmask),
+        // falling back to Auto (TLS 1.0..1.2) on older firmware.
+        Result rc = sslCreateContext(&impl_->sslCtx, SslVersion_TlsV12 | SslVersion_TlsV13);
         if (R_FAILED(rc)) {
             rc = sslCreateContext(&impl_->sslCtx, SslVersion_Auto);
         }
@@ -292,6 +306,8 @@ HttpResponse SwitchNativeHttpClient::execute(
             if (flags >= 0) {
                 ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
             }
+            int keepAlive = 1;
+            ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, sizeof(keepAlive));
 
             const int cRc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
             if (cRc == 0) {
@@ -381,7 +397,6 @@ HttpResponse SwitchNativeHttpClient::execute(
             sslConnectionSetOption(&sslConn, SslOptionType_DoNotCloseSocket, true);
             sslConnectionSetOption(&sslConn, SslOptionType_SkipDefaultVerify, true);
             sslConnectionSetVerifyOption(&sslConn, 0);
-            sslConnectionSetIoMode(&sslConn, SslIoMode_NonBlocking);
             sslConnectionSetHostName(&sslConn, pu.host.c_str(), static_cast<u32>(pu.host.size()));
 
             int outFd = socketSslConnectionSetSocketDescriptor(&sslConn, ownedSock);
@@ -389,6 +404,16 @@ HttpResponse SwitchNativeHttpClient::execute(
                 closeTransport();
                 resp.error = "SSL 绑定 Socket 失败";
                 return resp;
+            }
+
+            // CRITICAL (libnx ssl.h): SetIoMode MUST be called AFTER SetSocketDescriptor succeeds!
+            // Calling it before SetSocketDescriptor fails silently and leaves SslIoMode_Blocking (5-min hang).
+            const Result ioModeRc = sslConnectionSetIoMode(&sslConn, SslIoMode_NonBlocking);
+            if (R_FAILED(ioModeRc)) {
+                char diagBuf[128];
+                std::snprintf(diagBuf, sizeof(diagBuf), "SetIoMode failed rc=0x%x (m=%u d=%u) host=%s",
+                              ioModeRc, R_MODULE(ioModeRc), R_DESCRIPTION(ioModeRc), pu.host.c_str());
+                logHttpDiag("ssl_iomode", diagBuf);
             }
 
             const auto hsStart = std::chrono::steady_clock::now();
@@ -407,6 +432,10 @@ HttpResponse SwitchNativeHttpClient::execute(
                     break;
                 }
                 if (!isSslWouldBlock(rc)) {
+                    char diagBuf[128];
+                    std::snprintf(diagBuf, sizeof(diagBuf), "hs rc=0x%x (m=%u d=%u) host=%s",
+                                  rc, R_MODULE(rc), R_DESCRIPTION(rc), pu.host.c_str());
+                    logHttpDiag("ssl_hs", diagBuf);
                     break;
                 }
                 const int elapsedMs = static_cast<int>(
@@ -512,6 +541,10 @@ HttpResponse SwitchNativeHttpClient::execute(
                         return static_cast<ssize_t>(got);
                     }
                     if (!isSslWouldBlock(rc)) {
+                        char diagBuf[128];
+                        std::snprintf(diagBuf, sizeof(diagBuf), "read rc=0x%x (m=%u d=%u) host=%s",
+                                      rc, R_MODULE(rc), R_DESCRIPTION(rc), pu.host.c_str());
+                        logHttpDiag("ssl_read", diagBuf);
                         readTimedOutOrFailed = true;
                         return -1;
                     }
@@ -724,6 +757,7 @@ HttpResponse SwitchNativeHttpClient::execute(
             return resp;
         }
 
+        bool incompleteBody = false;
         if (isChunked) {
             std::string cbuf = std::move(leftover);
             std::size_t cpos = 0;
@@ -788,6 +822,9 @@ HttpResponse SwitchNativeHttpClient::execute(
                 if (!emitData(ioBuf, static_cast<std::size_t>(n))) break;
                 remaining -= static_cast<std::int64_t>(n);
             }
+            if (remaining > 0 && !aborted && !readAborted) {
+                incompleteBody = true;
+            }
         } else {
             if (!leftover.empty()) {
                 emitData(leftover.data(), leftover.size());
@@ -800,8 +837,8 @@ HttpResponse SwitchNativeHttpClient::execute(
         }
 
         closeTransport();
-        if (readTimedOutOrFailed && !aborted && !readAborted && resp.error.empty()) {
-            resp.error = "网络读取超时或连接中断";
+        if ((readTimedOutOrFailed || incompleteBody) && !aborted && !readAborted && resp.error.empty()) {
+            resp.error = readTimedOutOrFailed ? "网络读取超时或连接中断" : "连接提前关闭（数据不完整）";
         }
         return resp;
     }

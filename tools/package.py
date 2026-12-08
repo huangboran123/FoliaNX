@@ -8,7 +8,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 NAME = "FoliaNX"
 DISPLAY_NAME = "浮叶音乐"
 AUTHOR = "huangboran"
-VERSION = "v0.1.3"
+VERSION = "v0.1.4"
 SYS_TID = "42000000000F011A"
 ROOT = Path(__file__).resolve().parent.parent
 
