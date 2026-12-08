@@ -133,11 +133,9 @@ public:
             spoolCommitted_ = false;
             spoolPath_.clear();
             spoolWritten_ = 0;
-            spoolFlushed_ = 0;
             spoolFinalSize_ = 0;
             farStart_ = 0;
             farBuf_.clear();
-            consumerWaitingForSpool_.store(false, std::memory_order_release);
             activeFetchGen_.fetch_add(1, std::memory_order_acq_rel);
         }
 
@@ -170,16 +168,17 @@ public:
         std::unique_lock<std::mutex> lock(mutex_);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(14);
         while (!aborted() && !closing_) {
-            if (winEnd_ >= static_cast<std::int64_t>(kRingInitialWarmup) || (eof_ && winEnd_ > 0)) {
+            const std::int64_t availStart = spoolActive_ ? std::max(winEnd_, spoolWritten_) : winEnd_;
+            if (availStart >= static_cast<std::int64_t>(kRingInitialWarmup) || (eof_ && availStart > 0)) {
                 return true;
             }
-            if (ioError_ || (eof_ && winEnd_ == 0)) {
+            if (ioError_ || (eof_ && availStart == 0)) {
                 lock.unlock();
                 close();
                 return false;
             }
             if (std::chrono::steady_clock::now() >= deadline) {
-                const bool haveEnough = (winEnd_ >= 4096);
+                const bool haveEnough = (availStart >= 4096);
                 if (!haveEnough) {
                     ioError_ = true;
                     setNetState(BgNetState::NetError);
@@ -188,7 +187,7 @@ public:
                 }
                 return haveEnough;
             }
-            dataCv_.wait_for(lock, std::chrono::milliseconds(40));
+            dataCv_.wait_for(lock, std::chrono::milliseconds(30));
         }
         lock.unlock();
         close();
@@ -213,17 +212,8 @@ public:
             threadStarted_ = false;
         }
 
-        // Consumer reader handle & producer writer handle are both safe to finalize now
-        {
-            std::lock_guard<std::mutex> rl(spoolReadMutex_);
-            if (spoolReadFp_) {
-                std::fclose(spoolReadFp_);
-                spoolReadFp_ = nullptr;
-            }
-            spoolReadPath_.clear();
-            spoolReadStdioBuf_.clear();
-            spoolReadStdioBuf_.shrink_to_fit();
-        }
+        // Always close the single shared handle before commit/abort rename/remove on Horizon OS
+        spoolFile_.close();
 
         std::string spPath;
         bool spComplete = false;
@@ -240,7 +230,6 @@ public:
             spoolComplete_ = false;
             spoolCommitted_ = false;
             spoolWritten_ = 0;
-            spoolFlushed_ = 0;
             spoolFinalSize_ = 0;
             farStart_ = 0;
             farBuf_.clear();
@@ -313,43 +302,19 @@ public:
                 continue;
             }
 
-            // 2. Local spool-to-SD / committed .dat path: read already-flushed bytes without blocking producer
-            if (spoolActive_ && !spoolPath_.empty() && readPos_ >= 0 && readPos_ < spoolFlushed_) {
+            // 2. Single-handle shared spool / committed .dat path: reads immediately from the same
+            //    open O_RDWR handle (or RAM staging/read-ahead buffer) without EVER hitting Horizon TargetLocked!
+            if (spoolActive_ && readPos_ >= 0 && readPos_ < spoolWritten_) {
                 if (!farBuf_.empty()) {
                     farBuf_.clear();
                     farBuf_.shrink_to_fit();
                 }
-                const std::string spPath = spoolPath_;
                 const std::int64_t pos = readPos_;
-                const std::size_t avail = static_cast<std::size_t>(spoolFlushed_ - pos);
+                const std::size_t avail = static_cast<std::size_t>(spoolWritten_ - pos);
                 const std::size_t want = std::min(bytes - totalRead, avail);
                 lock.unlock();
 
-                std::size_t got = 0;
-                {
-                    std::lock_guard<std::mutex> rl(spoolReadMutex_);
-                    if (spoolReadFp_ && spoolReadPath_ != spPath) {
-                        std::fclose(spoolReadFp_);
-                        spoolReadFp_ = nullptr;
-                        spoolReadPath_.clear();
-                    }
-                    if (!spoolReadFp_) {
-                        spoolReadFp_ = std::fopen(spPath.c_str(), "rb");
-                        if (spoolReadFp_) {
-                            spoolReadPath_ = spPath;
-                            if (spoolReadStdioBuf_.size() != 32 * 1024) {
-                                spoolReadStdioBuf_.resize(32 * 1024);
-                            }
-                            std::setvbuf(spoolReadFp_, spoolReadStdioBuf_.data(), _IOFBF, spoolReadStdioBuf_.size());
-                        }
-                    }
-                    if (spoolReadFp_) {
-                        std::clearerr(spoolReadFp_);
-                        if (std::fseek(spoolReadFp_, static_cast<long>(pos), SEEK_SET) == 0) {
-                            got = std::fread(out + totalRead, 1, want, spoolReadFp_);
-                        }
-                    }
-                }
+                const std::size_t got = spoolFile_.readAt(pos, out + totalRead, want);
 
                 lock.lock();
                 if (closing_ || aborted()) break;
@@ -361,16 +326,14 @@ public:
                     continue;
                 }
                 if (eof_ || ioError_) break;
-                consumerWaitingForSpool_.store(true, std::memory_order_release);
                 dataCv_.wait_for(lock, std::chrono::milliseconds(15));
                 continue;
             }
 
-            // 3. Spool download in flight: wait briefly if nearby (<= 512 KiB), or serve far-ahead seek via
+            // 3. Spool download in flight: wait briefly if nearby (<= 128 KiB), or serve far-ahead seek via
             //    a separate 64 KiB Range window WITHOUT interrupting the background 0->EOF full-song download!
             if (spoolActive_ && !spoolComplete_) {
-                if (readPos_ < spoolWritten_ + 512 * 1024) {
-                    consumerWaitingForSpool_.store(true, std::memory_order_release);
+                if (readPos_ < spoolWritten_ + 128 * 1024) {
                     dataCv_.wait_for(lock, std::chrono::milliseconds(15));
                     continue;
                 }
@@ -471,9 +434,6 @@ public:
         // Nearby seeks hit RAM/SD or wait <100ms for full-speed spool; far-ahead seeks use `farBuf_` seamlessly.
         if (spoolActive_ && !spoolPath_.empty()) {
             readPos_ = next;
-            if (!spoolComplete_ && next > spoolFlushed_ && (next - spoolWritten_) <= 512 * 1024) {
-                consumerWaitingForSpool_.store(true, std::memory_order_release);
-            }
             updateBufferPercentLocked();
             dataCv_.notify_all();
             return true;
@@ -549,7 +509,7 @@ private:
             setBufferPercent(static_cast<std::uint8_t>(pct));
             return;
         }
-        const std::int64_t availEnd = spoolActive_ ? std::max(winEnd_, spoolFlushed_) : winEnd_;
+        const std::int64_t availEnd = spoolActive_ ? std::max(winEnd_, spoolWritten_) : winEnd_;
         const std::int64_t ahead = std::max<std::int64_t>(0, availEnd - readPos_);
         constexpr std::int64_t kMaxAhead = static_cast<std::int64_t>(kRingCap - kRingKeepBehind);
         const int pct = std::clamp<int>(static_cast<int>((ahead * 100) / kMaxAhead), 0, 100);
@@ -730,41 +690,34 @@ private:
         std::int64_t curOffset = 0;
         int consecutiveErrors = 0;
 
-        // Full-speed spool-to-SD writer: eliminates 256 KiB TCP back-pressure against CDNs!
-        // While spooling, the producer downloads the entire song at full Wi-Fi speed (2-4s) and closes
-        // the network socket; close() atomically commits .part -> .dat once consumer handles close.
-        std::FILE* cacheFp = nullptr;
+        // Full-speed single-handle spool-to-SD writer (SharedSpoolFile):
+        // Uses ONE O_RDWR handle so the audio thread reads immediately while the producer downloads
+        // 100% of the song at full Wi-Fi speed without hitting Horizon OS ResultFsTargetLocked (0x202)!
+        bool cacheOpen = false;
         std::string cachePartPath;
-        std::vector<char> cacheStdioBuf;
         std::int64_t cacheWritten = 0;
-        std::int64_t cacheFlushed = 0;
         bool cacheDisabled = !(cacheOpt_.cache && !cacheOpt_.cacheKey.empty() && cacheOpt_.cache->limitMb() > 0);
         bool spoolFinalized = false;
 
+        // IMPORTANT: Must be called WITHOUT holding `mutex_` to avoid lock inversion with `spoolFile_`.
         auto abortCacheRecording = [&]() {
-            if (cacheFp) {
-                std::fclose(cacheFp);
-                cacheFp = nullptr;
-            }
-            cacheStdioBuf.clear();
-            cacheStdioBuf.shrink_to_fit();
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 spoolActive_ = false;
                 spoolComplete_ = false;
                 spoolWritten_ = 0;
-                spoolFlushed_ = 0;
                 spoolFinalSize_ = 0;
-                // Keep spoolPath_ intact so close() removes the .part file safely AFTER spoolReadFp_ closes!
             }
+            spoolFile_.close();
+            cacheOpen = false;
             cachePartPath.clear();
             cacheWritten = 0;
-            cacheFlushed = 0;
             cacheDisabled = true;
         };
 
+        // IMPORTANT: Must be called WITHOUT holding `mutex_`.
         auto ensureCacheOpenAtZero = [&](std::int64_t knownTotal) {
-            if (cacheDisabled || cacheFp || spoolFinalized || curOffset != 0) return;
+            if (cacheDisabled || cacheOpen || spoolFinalized || curOffset != 0) return;
             const std::uint32_t limMb = cacheOpt_.cache->limitMb();
             if (limMb < AudioCacheManager::kUnlimitedLimitMb) {
                 const std::uint64_t limitBytes = static_cast<std::uint64_t>(limMb) * 1024ULL * 1024ULL;
@@ -778,66 +731,39 @@ private:
                 cacheDisabled = true;
                 return;
             }
-            cacheFp = std::fopen(cachePartPath.c_str(), "wb");
-            if (!cacheFp) {
+            // 64 KiB write coalescing + 32 KiB read-ahead fits comfortably inside folia-sys's 3.0 MiB heap!
+            if (!spoolFile_.openForWriteRead(cachePartPath, 64 * 1024, 32 * 1024)) {
                 cacheDisabled = true;
                 cachePartPath.clear();
                 return;
             }
-            cacheStdioBuf.resize(128 * 1024); // 128 KiB SD write buffer prevents fsdev stalls inside TLS recv
-            std::setvbuf(cacheFp, cacheStdioBuf.data(), _IOFBF, cacheStdioBuf.size());
+            cacheOpen = true;
             cacheWritten = 0;
-            cacheFlushed = 0;
-            // Caller already holds mutex_ when invoked from onHeaders
-            spoolPath_ = cachePartPath;
-            spoolActive_ = true;
-            spoolComplete_ = false;
-            spoolCommitted_ = false;
-            spoolWritten_ = 0;
-            spoolFlushed_ = 0;
-            spoolFinalSize_ = 0;
-        };
-
-        auto flushSpoolNow = [&]() {
-            if (!cacheFp) return;
-            if (cacheFlushed < cacheWritten) {
-                std::fflush(cacheFp);
-                cacheFlushed = cacheWritten;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                spoolPath_ = cachePartPath;
+                spoolActive_ = true;
+                spoolComplete_ = false;
+                spoolCommitted_ = false;
+                spoolWritten_ = 0;
+                spoolFinalSize_ = 0;
             }
         };
 
-        // Closes writer handle and immediately promotes .part -> .dat mid-song so the track is permanently
-        // cached on SD card the exact second the full-bandwidth download finishes!
-        // IMPORTANT: Must be called WITHOUT holding `mutex_` to preserve lock order (`spoolReadMutex_` -> `mutex_`).
+        // Atomically flushes, promotes .part -> .dat mid-song, and reopens .dat read-only under SharedSpoolFile::ioMutex_.
+        // IMPORTANT: Must be called WITHOUT holding `mutex_`.
         auto finishAndCommitSpool = [&](std::int64_t expectedTotal) {
-            if (!cacheFp || spoolFinalized) return;
-            flushSpoolNow();
-            std::fclose(cacheFp);
-            cacheFp = nullptr;
-            cacheStdioBuf.clear();
-            cacheStdioBuf.shrink_to_fit();
+            if (!cacheOpen || spoolFinalized) return;
             spoolFinalized = true;
+            cacheOpen = false;
 
             const bool validFull = (expectedTotal > 0 && cacheWritten == expectedTotal) ||
                                    (expectedTotal <= 0 && cacheWritten >= 2048);
             std::string newCommittedPath;
-            bool committedNow = false;
-            if (validFull && cacheOpt_.cache && !cachePartPath.empty()) {
-                std::lock_guard<std::mutex> rl(spoolReadMutex_);
-                if (spoolReadFp_) {
-                    std::fclose(spoolReadFp_);
-                    spoolReadFp_ = nullptr;
-                }
-                spoolReadPath_.clear();
-                if (cacheOpt_.cache->commitPartFile(
-                        cacheOpt_.cacheKey, cachePartPath, static_cast<std::uint64_t>(cacheWritten))) {
-                    newCommittedPath = cacheOpt_.cache->committedPath(cacheOpt_.cacheKey);
-                    committedNow = !newCommittedPath.empty();
-                }
-            }
+            const bool committedNow = spoolFile_.finishAndPromote(
+                cacheOpt_.cache, cacheOpt_.cacheKey, cachePartPath, expectedTotal, newCommittedPath);
 
             std::lock_guard<std::mutex> lock(mutex_);
-            spoolFlushed_ = cacheWritten;
             spoolWritten_ = cacheWritten;
             spoolComplete_ = validFull;
             spoolFinalSize_ = validFull ? cacheWritten : 0;
@@ -863,12 +789,12 @@ private:
                     seekRequested_ = false;
                     consecutiveErrors = 0;
                     setRetryCount(0);
-                    if (cacheFp && curOffset != cacheWritten) {
+                    if (cacheOpen && curOffset != cacheWritten) {
                         lock.unlock();
                         abortCacheRecording();
                         lock.lock();
                         if (closing_) break;
-                    } else if (!cacheFp && curOffset > 0) {
+                    } else if (!cacheOpen && curOffset > 0) {
                         cacheDisabled = true;
                     }
                 } else if (eof_ || ioError_) {
@@ -876,12 +802,12 @@ private:
                     spaceCv_.wait_for(lock, std::chrono::milliseconds(60));
                     continue;
                 } else {
-                    curOffset = (spoolActive_ && cacheFp) ? cacheWritten : winEnd_;
+                    curOffset = (spoolActive_ && cacheOpen) ? cacheWritten : winEnd_;
                 }
                 myFetchGen = activeFetchGen_.load(std::memory_order_acquire);
                 if (totalSize_ >= 0 && curOffset >= totalSize_) {
                     const std::int64_t finalTot = totalSize_;
-                    if (cacheFp) {
+                    if (cacheOpen) {
                         lock.unlock();
                         finishAndCommitSpool(finalTot);
                         lock.lock();
@@ -894,7 +820,7 @@ private:
                     dataCv_.notify_all();
                     continue;
                 }
-                const std::int64_t availEnd = spoolActive_ ? std::max(winEnd_, spoolFlushed_) : winEnd_;
+                const std::int64_t availEnd = spoolActive_ ? std::max(winEnd_, spoolWritten_) : winEnd_;
                 const std::int64_t ahead = availEnd - readPos_;
                 silentResume = (curOffset > 0 && ahead >= 16 * 1024 && consecutiveErrors == 0);
             }
@@ -948,32 +874,40 @@ private:
                     }
                     if (statusCode == 206) {
                         headerAccepted = true;
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        if (totalRangeSz > 0) {
-                            totalSize_ = totalRangeSz;
-                            expectedStreamEnd = totalRangeSz;
-                        } else if (contentLen > 0) {
-                            expectedStreamEnd = curOffset + contentLen;
-                            if (totalSize_ < 0) totalSize_ = expectedStreamEnd;
+                        std::int64_t knownTot = -1;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            if (totalRangeSz > 0) {
+                                totalSize_ = totalRangeSz;
+                                expectedStreamEnd = totalRangeSz;
+                            } else if (contentLen > 0) {
+                                expectedStreamEnd = curOffset + contentLen;
+                                if (totalSize_ < 0) totalSize_ = expectedStreamEnd;
+                            }
+                            knownTot = totalSize_;
+                            if (!silentResume) setNetState(BgNetState::Buffering);
                         }
                         if (curOffset == 0 && !cacheDisabled) {
-                            ensureCacheOpenAtZero(totalSize_);
+                            ensureCacheOpenAtZero(knownTot);
                         }
-                        if (!silentResume) setNetState(BgNetState::Buffering);
                         return true;
                     }
                     if (statusCode == 200) {
                         if (curOffset == 0) {
                             headerAccepted = true;
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            if (contentLen > 0) {
-                                totalSize_ = contentLen;
-                                expectedStreamEnd = contentLen;
+                            std::int64_t knownTot = -1;
+                            {
+                                std::lock_guard<std::mutex> lock(mutex_);
+                                if (contentLen > 0) {
+                                    totalSize_ = contentLen;
+                                    expectedStreamEnd = contentLen;
+                                }
+                                knownTot = totalSize_;
+                                setNetState(BgNetState::Buffering);
                             }
                             if (!cacheDisabled) {
-                                ensureCacheOpenAtZero(totalSize_);
+                                ensureCacheOpenAtZero(knownTot);
                             }
-                            setNetState(BgNetState::Buffering);
                             return true;
                         }
                         // Fallback for servers that ignore Range (e.g. Navidrome transcoded streams): skip prefix bytes!
@@ -1025,18 +959,10 @@ private:
                         speedWindowBytes = 0;
                     }
 
-                    // Mode A: Full-speed Spool-to-SD (NEVER stalls TCP socket on 256 KiB RAM ring full!)
-                    if (cacheFp && streamCursor == cacheWritten) {
-                        const std::size_t wr = std::fwrite(data, 1, sz, cacheFp);
-                        if (wr == sz) {
+                    // Mode A: Full-speed single-handle Spool-to-SD (NEVER stalls TCP socket AND NEVER blocks audio!)
+                    if (cacheOpen && streamCursor == cacheWritten) {
+                        if (spoolFile_.append(data, sz)) {
                             cacheWritten += static_cast<std::int64_t>(sz);
-                            const bool needFlush =
-                                (cacheWritten <= 64 * 1024) ||
-                                ((cacheWritten - cacheFlushed) >= 256 * 1024) ||
-                                consumerWaitingForSpool_.exchange(false, std::memory_order_acq_rel);
-                            if (needFlush) {
-                                flushSpoolNow();
-                            }
                             {
                                 std::lock_guard<std::mutex> lock(mutex_);
                                 if (closing_ || aborted() || seekRequested_ ||
@@ -1044,7 +970,6 @@ private:
                                     return false;
                                 }
                                 spoolWritten_ = cacheWritten;
-                                spoolFlushed_ = cacheFlushed;
                                 // Opportunistically fill RAM ring while space exists (no blocking!)
                                 trimBehindLocked();
                                 if (winEnd_ == streamCursor) {
@@ -1055,7 +980,7 @@ private:
                                     }
                                 }
                                 updateBufferPercentLocked();
-                                const std::int64_t availEnd = std::max(winEnd_, spoolFlushed_);
+                                const std::int64_t availEnd = std::max(winEnd_, spoolWritten_);
                                 if ((availEnd - readPos_) >= static_cast<std::int64_t>(kRingInitialWarmup)) {
                                     setNetState(BgNetState::Streaming);
                                 }
@@ -1077,26 +1002,20 @@ private:
 
             if (aborted()) break;
 
-            // Flush any tail bytes written to spool before inspecting end state
-            if (cacheFp) {
-                flushSpoolNow();
-            }
-
             bool shouldBackoff = false;
             int backoffMs = 150;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 if (closing_) break;
-                if (spoolActive_ && cacheFp) {
+                if (spoolActive_ && cacheOpen) {
                     spoolWritten_ = cacheWritten;
-                    spoolFlushed_ = cacheFlushed;
                     dataCv_.notify_all();
                 }
                 if (seekRequested_ || activeFetchGen_.load(std::memory_order_acquire) != myFetchGen) {
                     continue; // Seek immediately restarts at new target
                 }
 
-                const std::int64_t downloadedEnd = (spoolActive_ && cacheFp) ? cacheWritten : winEnd_;
+                const std::int64_t downloadedEnd = (spoolActive_ && cacheOpen) ? cacheWritten : winEnd_;
                 const bool reachedEnd =
                     hitRangeEof ||
                     (totalSize_ > 0 && downloadedEnd >= totalSize_) ||
@@ -1106,7 +1025,7 @@ private:
                 if (reachedEnd) {
                     if (hitRangeEof && totalSize_ < 0) totalSize_ = curOffset;
                     const std::int64_t finalSz = (totalSize_ > 0) ? totalSize_ : downloadedEnd;
-                    if (cacheFp) {
+                    if (cacheOpen) {
                         lock.unlock();
                         finishAndCommitSpool(finalSz);
                         lock.lock();
@@ -1132,7 +1051,7 @@ private:
                 }
 
                 // Premature CDN drop (idle timeout, Wi-Fi blip, sleep/wake): resume seamlessly from downloadedEnd!
-                const std::int64_t availEnd = spoolActive_ ? std::max(winEnd_, spoolFlushed_) : winEnd_;
+                const std::int64_t availEnd = spoolActive_ ? std::max(winEnd_, spoolWritten_) : winEnd_;
                 const std::int64_t ahead = availEnd - readPos_;
                 if (receivedAny) {
                     // Made real forward progress -> silent reconnect when buffer is healthy!
@@ -1174,12 +1093,9 @@ private:
             }
         }
 
-        if (cacheFp) {
-            std::fclose(cacheFp);
-            cacheFp = nullptr;
+        if (cacheOpen) {
+            spoolFile_.flush();
         }
-        cacheStdioBuf.clear();
-        cacheStdioBuf.shrink_to_fit();
     }
 
     StreamInfo stream_;
@@ -1208,19 +1124,14 @@ private:
     std::int64_t seekTarget_ = 0;
     std::atomic<std::uint64_t> activeFetchGen_{0};
 
-    // Full-speed Spool-to-SD shared state (producer writes cacheFp, consumer reads spoolReadFp_)
+    // Full-speed single-handle Spool-to-SD shared state (SharedSpoolFile eliminates Horizon TargetLocked!)
+    SharedSpoolFile spoolFile_;
     bool spoolActive_ = false;
     bool spoolComplete_ = false;
     bool spoolCommitted_ = false;
     std::string spoolPath_;
     std::int64_t spoolWritten_ = 0;
-    std::int64_t spoolFlushed_ = 0;
     std::int64_t spoolFinalSize_ = 0;
-    std::atomic<bool> consumerWaitingForSpool_{false};
-    std::mutex spoolReadMutex_;
-    std::FILE* spoolReadFp_ = nullptr;
-    std::string spoolReadPath_;
-    std::vector<char> spoolReadStdioBuf_;
     std::int64_t farStart_ = 0;
     std::vector<std::uint8_t> farBuf_;
 

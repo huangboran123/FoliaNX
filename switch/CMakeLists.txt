@@ -3,7 +3,7 @@ project(FoliaNXSwitch LANGUAGES C CXX)
 
 set(FOLIANX_APP_NAME "浮叶音乐")
 set(FOLIANX_AUTHOR "huangboran")
-set(FOLIANX_VERSION "v0.2.1")
+set(FOLIANX_VERSION "v0.2.2")
 set(FOLIANX_BOREALIS_DIR "" CACHE PATH "Pinned xfangfang/borealis checkout")
 set(MEDIA_PORTLIBS "$ENV{DEVKITPRO}/portlibs/switch" CACHE PATH "Switch FFmpeg/mbedTLS/FreeType/Mesa portlibs")
 set(GLFW_PORTLIBS "$ENV{DEVKITPRO}/portlibs/switch" CACHE PATH "Switch glfw3 portlibs")

@@ -2,12 +2,19 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <vector>
+
+#if defined(__SWITCH__) || !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace folia {
 namespace {
@@ -225,6 +232,7 @@ bool AudioCacheManager::commitPartFile(const std::string& key, const std::string
         entries_.emplace(key, std::move(e));
     }
     totalBytes_ += static_cast<std::uint64_t>(actualSz);
+    activeKey_ = key;
 
     evictIfNeededLocked(key);
     saveIndexLocked();
@@ -410,6 +418,286 @@ void AudioCacheManager::evictIfNeededLocked(const std::string& protectKey) {
     for (const auto& k : evictedKeys) {
         entries_.erase(k);
     }
+}
+
+SharedSpoolFile::~SharedSpoolFile() {
+    close();
+}
+
+bool SharedSpoolFile::openRawLocked(const std::string& path, bool writeCreate) {
+    closeRawLocked();
+#if defined(__SWITCH__) || !defined(_WIN32)
+    const int flags = writeCreate ? (O_RDWR | O_CREAT | O_TRUNC) : O_RDONLY;
+    fd_ = ::open(path.c_str(), flags, 0644);
+    return fd_ >= 0;
+#else
+    fp_ = std::fopen(path.c_str(), writeCreate ? "w+b" : "rb");
+    if (!fp_) return false;
+    std::setvbuf(fp_, nullptr, _IONBF, 0);
+    return true;
+#endif
+}
+
+void SharedSpoolFile::closeRawLocked() {
+#if defined(__SWITCH__) || !defined(_WIN32)
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+#else
+    if (fp_) {
+        std::fclose(fp_);
+        fp_ = nullptr;
+    }
+#endif
+}
+
+bool SharedSpoolFile::writeRawLocked(std::int64_t offset, const std::uint8_t* data, std::size_t len) {
+    if (len == 0) return true;
+#if defined(__SWITCH__) || !defined(_WIN32)
+    if (fd_ < 0) return false;
+    if (::lseek(fd_, static_cast<off_t>(offset), SEEK_SET) < 0) return false;
+    std::size_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::write(fd_, data + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        done += static_cast<std::size_t>(n);
+    }
+    return true;
+#else
+    if (!fp_) return false;
+    std::clearerr(fp_);
+    if (std::fseek(fp_, static_cast<long>(offset), SEEK_SET) != 0) return false;
+    return std::fwrite(data, 1, len, fp_) == len;
+#endif
+}
+
+std::size_t SharedSpoolFile::readRawLocked(std::int64_t offset, std::uint8_t* dst, std::size_t len) {
+    if (len == 0 || !dst) return 0;
+#if defined(__SWITCH__) || !defined(_WIN32)
+    if (fd_ < 0) return 0;
+    if (::lseek(fd_, static_cast<off_t>(offset), SEEK_SET) < 0) return 0;
+    std::size_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::read(fd_, dst + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        done += static_cast<std::size_t>(n);
+    }
+    return done;
+#else
+    if (!fp_) return 0;
+    std::clearerr(fp_);
+    if (std::fseek(fp_, static_cast<long>(offset), SEEK_SET) != 0) return 0;
+    return std::fread(dst, 1, len, fp_);
+#endif
+}
+
+bool SharedSpoolFile::flushLocked() {
+    if (writeBuf_.empty()) return true;
+    if (!open_ || !writable_) return false;
+    if (!writeRawLocked(diskSize_, writeBuf_.data(), writeBuf_.size())) {
+        return false;
+    }
+    diskSize_ += static_cast<std::int64_t>(writeBuf_.size());
+    writeBuf_.clear();
+    totalWritten_ = diskSize_;
+    return true;
+}
+
+bool SharedSpoolFile::openForWriteRead(
+    const std::string& path,
+    std::size_t writeBufCap,
+    std::size_t readCacheCap) {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    closeRawLocked();
+    open_ = false;
+    writable_ = false;
+    diskSize_ = 0;
+    totalWritten_ = 0;
+    writeBuf_.clear();
+    readCache_.clear();
+    readCacheStart_ = 0;
+
+    if (path.empty()) return false;
+    if (!openRawLocked(path, true)) return false;
+
+    writeBufCap_ = std::max<std::size_t>(4096, writeBufCap);
+    readCacheCap_ = std::max<std::size_t>(4096, readCacheCap);
+    writeBuf_.reserve(writeBufCap_);
+    open_ = true;
+    writable_ = true;
+    return true;
+}
+
+bool SharedSpoolFile::append(const std::uint8_t* data, std::size_t len) {
+    if (len == 0) return true;
+    if (!data) return false;
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    if (!open_ || !writable_) return false;
+
+    std::size_t off = 0;
+    while (off < len) {
+        const std::size_t rem = len - off;
+        if (!writeBuf_.empty() && writeBuf_.size() + rem > writeBufCap_) {
+            if (!flushLocked()) return false;
+        }
+        if (writeBuf_.empty() && rem >= writeBufCap_) {
+            // Write in bounded chunks (<= writeBufCap_) so concurrent audio reads never wait long on ioMutex_
+            const std::size_t chunk = std::min(rem, writeBufCap_);
+            if (!writeRawLocked(diskSize_, data + off, chunk)) return false;
+            diskSize_ += static_cast<std::int64_t>(chunk);
+            totalWritten_ = diskSize_;
+            off += chunk;
+        } else {
+            const std::size_t take = std::min(rem, writeBufCap_ - writeBuf_.size());
+            writeBuf_.insert(writeBuf_.end(), data + off, data + off + take);
+            totalWritten_ = diskSize_ + static_cast<std::int64_t>(writeBuf_.size());
+            off += take;
+        }
+    }
+    return true;
+}
+
+bool SharedSpoolFile::flush() {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    return flushLocked();
+}
+
+std::size_t SharedSpoolFile::readAt(std::int64_t offset, std::uint8_t* dst, std::size_t len) {
+    if (!dst || len == 0 || offset < 0) return 0;
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    if (!open_ || offset >= totalWritten_) return 0;
+
+    const std::size_t want = std::min<std::size_t>(
+        len, static_cast<std::size_t>(totalWritten_ - offset));
+    std::size_t totalGot = 0;
+
+    while (totalGot < want) {
+        const std::int64_t cur = offset + static_cast<std::int64_t>(totalGot);
+        const std::size_t rem = want - totalGot;
+
+        // 1. Hot RAM staging buffer [diskSize_, totalWritten_): zero SD I/O!
+        if (cur >= diskSize_) {
+            const std::size_t wbOff = static_cast<std::size_t>(cur - diskSize_);
+            if (wbOff >= writeBuf_.size()) break;
+            const std::size_t n = std::min(rem, writeBuf_.size() - wbOff);
+            std::memcpy(dst + totalGot, writeBuf_.data() + wbOff, n);
+            totalGot += n;
+            continue;
+        }
+
+        // 2. RAM sequential read-ahead window inside [0, diskSize_)
+        if (!readCache_.empty() &&
+            cur >= readCacheStart_ &&
+            cur < readCacheStart_ + static_cast<std::int64_t>(readCache_.size())) {
+            const std::size_t rcOff = static_cast<std::size_t>(cur - readCacheStart_);
+            const std::size_t n = std::min(rem, readCache_.size() - rcOff);
+            std::memcpy(dst + totalGot, readCache_.data() + rcOff, n);
+            totalGot += n;
+            continue;
+        }
+
+        // 3. Direct read from the single shared handle [0, diskSize_)
+        const std::size_t diskAvail = static_cast<std::size_t>(diskSize_ - cur);
+        if (rem >= readCacheCap_) {
+            const std::size_t toRead = std::min(rem, diskAvail);
+            const std::size_t got = readRawLocked(cur, dst + totalGot, toRead);
+            if (got == 0) break;
+            totalGot += got;
+        } else {
+            const std::size_t toFill = std::min(readCacheCap_, diskAvail);
+            readCache_.resize(toFill);
+            const std::size_t got = readRawLocked(cur, readCache_.data(), toFill);
+            readCache_.resize(got);
+            readCacheStart_ = cur;
+            if (got == 0) break;
+            const std::size_t n = std::min(rem, got);
+            std::memcpy(dst + totalGot, readCache_.data(), n);
+            totalGot += n;
+        }
+    }
+
+    return totalGot;
+}
+
+bool SharedSpoolFile::finishAndPromote(
+    AudioCacheManager* cache,
+    const std::string& cacheKey,
+    const std::string& partPath,
+    std::int64_t expectedTotal,
+    std::string& promotedPathOut) {
+    promotedPathOut.clear();
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    if (!open_) return false;
+
+    const bool flushedOk = flushLocked();
+    const std::int64_t finalWritten = diskSize_;
+    writeBuf_.clear();
+    writeBuf_.shrink_to_fit();
+    writable_ = false;
+
+    // Release the single open handle BEFORE rename so Horizon OS fsdev rename succeeds 100%!
+    closeRawLocked();
+
+    const bool validFull = flushedOk &&
+        ((expectedTotal > 0 && finalWritten == expectedTotal) ||
+         (expectedTotal <= 0 && finalWritten >= 2048));
+
+    bool promoted = false;
+    if (validFull && cache && !cacheKey.empty() && !partPath.empty()) {
+        if (cache->commitPartFile(cacheKey, partPath, static_cast<std::uint64_t>(finalWritten))) {
+            const std::string dstPath = cache->committedPath(cacheKey);
+            if (!dstPath.empty() && openRawLocked(dstPath, false)) {
+                promotedPathOut = dstPath;
+                promoted = true;
+            }
+        }
+    }
+
+    if (!promoted && !partPath.empty()) {
+        // If promotion was skipped (e.g. cap changed), keep reading `.part` cleanly until track ends
+        openRawLocked(partPath, false);
+    }
+
+#if defined(__SWITCH__) || !defined(_WIN32)
+    open_ = (fd_ >= 0);
+#else
+    open_ = (fp_ != nullptr);
+#endif
+    totalWritten_ = diskSize_ = finalWritten;
+    return promoted;
+}
+
+void SharedSpoolFile::close() {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    closeRawLocked();
+    open_ = false;
+    writable_ = false;
+    diskSize_ = 0;
+    totalWritten_ = 0;
+    writeBuf_.clear();
+    writeBuf_.shrink_to_fit();
+    readCache_.clear();
+    readCache_.shrink_to_fit();
+    readCacheStart_ = 0;
+}
+
+bool SharedSpoolFile::isOpen() const {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    return open_;
+}
+
+std::int64_t SharedSpoolFile::writtenBytes() const {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    return totalWritten_;
 }
 
 } // namespace folia
