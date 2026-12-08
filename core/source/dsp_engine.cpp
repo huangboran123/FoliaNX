@@ -271,8 +271,12 @@ void AudioDspEngine::runFftAnalysis(std::size_t processedFrames) {
     float hhMag = 0.0f;
     for (std::size_t k = 24; k <= 76 && k < half; ++k) hhMag += std::abs(spectrum[k]);
     const float hhRaw = std::clamp(std::log1p((hhMag / 53.0f) * 0.90f) / 2.8f, 0.0f, 1.0f);
+    // Bins 2-16 (~375-3000 Hz): vocal formant presence envelope
+    float vocalMag = 0.0f;
+    for (std::size_t k = 2; k <= 16 && k < half; ++k) vocalMag += std::abs(spectrum[k]);
+    const float vocalRaw = std::clamp(std::log1p((vocalMag / 15.0f) * 0.72f) / 3.0f, 0.0f, 1.0f);
     const float dtSec = static_cast<float>(processedFrames) / static_cast<float>(kSampleRate);
-    const auto beat = beatTracker_.update(subKick, snareRaw, hhRaw, dtSec);
+    const auto beat = beatTracker_.update(subKick, snareRaw, hhRaw, dtSec, vocalRaw);
 
     std::lock_guard<std::mutex> lock(bandsMutex_);
     for (std::size_t b = 0; b < AudioBands::kSpectrumBins; ++b) {
@@ -288,6 +292,10 @@ void AudioDspEngine::runFftAnalysis(std::size_t processedFrames) {
     bands_.hihatEnergy = beat.hihat;
     bands_.beatImpact = beat.beatImpact;
     bands_.downbeatImpact = beat.downbeatImpact;
+    bands_.vocalEnergy = beat.vocal;
+    bands_.bpm = beat.bpm;
+    bands_.beatPhase = beat.beatPhase;
+    bands_.barBeatIndex = beat.barBeatIndex;
     bands_.beatCount = beat.beatCount;
 }
 

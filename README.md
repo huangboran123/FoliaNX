@@ -13,7 +13,7 @@
 - **三位一体运行形态**：支持前台 60fps 沉浸式播放、游戏过程中 Atmosphère 后台持续听歌（独立调节音乐与游戏混音音量），以及 Tesla / Ultrahand 游戏内侧边控台（支持 48×48 圆角专辑封面与随封面平滑变化的动态主题配色）。
 - **零后端四大直连音源**：支持 **本地 SD 曲库**、**网易云音乐**、**QQ 音乐** 与 **Navidrome / OpenSubsonic**，全部协议加解密与扫码鉴权均在 Switch 本机完成，无需部署中转服务器。
 - **全格式逐字歌词体系**：原生解析 **AMLL TTML / 网易云 YRC / QQ QRC / Enhanced LRC / LRC**，自动通过 **AMLL TTML DB** 补全逐字时间轴、翻译、罗马音与左右对唱分轨。
-- **沉浸式 OpenGL 舞台与交互**：内建 8 套 Folia 经典全屏歌词舞台主题、4 套无分支优化的 OpenGL 3.30 动态背景着色器、封面 6 桶 Median-cut 实时取色、日/夜双配色体系、3D CoverFlow 封面流、共享元素转场动画与 Switch 风格程序化交互音效。
+- **沉浸式 OpenGL 舞台与交互**：完整 1:1 复刻上游 `folia-major` **全部 18 套全屏歌词舞台主题** 与 **6 套无分支优化的 OpenGL 3.30 动态背景着色器**（含 5 款 Paper Shaders 风格 `Nomand` 材质滤镜、独立 Pass 2 GPU `Sora` 150 星图与 SD/URL 自定义壁纸）、5 级 Dual-Kawase Bloom 与后处理特效、封面 6 桶 Median-cut 实时取色、日/夜双配色体系、3D CoverFlow 封面流、共享元素转场动画与 Switch 风格程序化交互音效。
 - **双模无缝音频引擎**：检测到后台 `folia-sys` 时自动接管播放且退出 NRO 不中断音乐；独立运行时平滑回退前台 `FFmpeg + audren` 引擎，享有 10 段 Biquad EQ、混响、黑胶/磁带质感、平滑 Crossfade 与 256 点 FFT 实时频谱。
 - **本机加密凭据保险箱**：账号 Cookie、虚拟设备参数与用户偏好使用 **PBKDF2-HMAC-SHA256 + AES-256-GCM** 加密存储于 `sdmc:/switch/FoliaNX/vault.fnx`，前台与后台共享读写。
 
@@ -36,7 +36,7 @@ flowchart TB
     end
 
     subgraph App["app/ 前台主程序 — FoliaNX.nro"]
-        UI["Borealis + NanoVG UI<br/>3D CoverFlow / GridMap / UnifiedPanel / 8套舞台"]
+        UI["Borealis + NanoVG UI<br/>3D CoverFlow / GridMap / UnifiedPanel / 18套舞台"]
         GL["OpenGL 3.30 FBO 流体背景<br/>640x360 无分支着色器"]
         FrontAudio["独立模式音频管线<br/>FFmpeg + HTTP Range + audren (音乐/音效双Voice)"]
     end
@@ -120,16 +120,26 @@ flowchart TB
 
 ### 3. 视觉舞台、首页与悬浮面板（`app/source/*_view.cpp`）
 
-- **8 套 1:1 移植 Folia 歌词舞台主题（`lyric_stage_view.cpp`）**：
+- **18 套全量 1:1 对齐 Folia 歌词舞台主题（`lyric_stage_view.cpp` / `lyric_stage_phase2.cpp` / `lyric_stage_phase3.cpp`）**：
   1. **经典 · Classic**：左侧专辑封面 + 实时频谱丝带，右侧弹簧阻尼逐字扫光歌词。
-  2. **浮名 · Fume**：建筑线框 + 背景词墙 + 大号衬线字（`NotoSerifSC`）+ 金色印章与四芒星火花。
-  3. **流光 · Lumiere**：几何浮影 + 波浪律动字形 + 逐字暖金光晕绽放。
-  4. **云阶 · Partita**：交错乐章布局 + 十字建筑参考线 + 焦点放大辉光。
-  5. **华彩 · Cadenza**：二维星丛排布 + 暖金光环律动。
-  6. **摆轮 · Pendolo**：程序化机械制表齿轮/游丝表盘 + 放射弧形歌词轮盘。
-  7. **倾城 · Tilt**：斜体亮蓝错落大字 + 极简双层构图。
-  8. **清唱 · Cappella**：左右交替聊天气泡（原生适配对唱分轨）+ 逐字打字显现。
-- **4 套动态背景（`BackgroundStyle`）**：`Fluid 流体`、`Latent 几何浮影`、`Monet 莫奈柔雾`、`Sora 星空夜幕`，均完整适配 **暗夜 / 日间柔光（Daylight）** 双主题。
+  2. **浮名 · Fume**：整曲编舞杂志画幅 + 2D 弹簧相机 + 大号衬线字（`NotoSerifSC`）与四芒星火花。
+  3. **绘光 · Lumiere**：10 套体积光场光学机位（`lightFieldShader`）+ 5 级 Dual-Kawase HDR Bloom。
+  4. **云阶 · Partita**：交错乐章布局 + `GlowWord` 三态弹簧词池 + 十字建筑参考线。
+  5. **心象 · Cadenza**：二维星丛排布 + 暖金光环律动与词块绽放。
+  6. **时计 · Pendolo**：程序化机械制表齿轮/游丝表盘 + 真实鼓面物理形变 + 放射弧形歌词轮盘。
+  7. **倾诉 · Tilt**：1~4 行概率排版 + 斜体亮蓝错落大字 + 逐字脉冲。
+  8. **群唱 · Cappella**：多角色矢量头像与贴纸 + 左右交替弹性聊天气泡（原生适配对唱分轨）。
+  9. **花火 · Hanabi**：上升式夜空烟花舞台 + 段落切换转场（升空/闪白/绽放）+ 节拍礼花。
+  10. **隐喻 · Metaphor**：2-Pass GPU 墨汁/网点/砂纸显影 + 副歌黑白反色与镜头切入。
+  11. **回环 · Claddagh**：180° 环形弹簧轨道歌词与双环律动。
+  12. **莫奈 · Monet**：印象派杂志海报构图 + 封面色块错峰入场与实时频谱。
+  13. **静止 · Still**：零着色器极简省电纯色舞台，专注歌词阅读。
+  14. **商籁 · Sonnet**：现代杂志 MG PV + GPU 桶形镜头畸变/RGB 色散/重拍撕裂故障与矢量图标弹入。
+  15. **凝彩 · Tempera**：多色系水粉画纸画布 + 节拍驱动墨彩飞溅与厚涂画框排版。
+  16. **镜台 · Diorama**：3D 透视水镜着色器地板 + 6 组鼓点扩散水纹 + 空间悬浮景片脉冲。
+  17. **雾笺 · Nebbia**：物理凝雾玻璃雨夜/梦海光斑着色器 + 随歌词进度滑动的指尖擦雾聚光灯与哈气绽放。
+  18. **町景 · Machi**：多层次日系夜街视差剪影 + 连续慢速漫游 + 随节拍呼吸的路灯与霓虹灯牌。
+- **6 套动态背景引擎（`BackgroundStyle`）**：`Fluid 流体`、`Latent 几何浮影`、`Monet 莫奈柔雾`、`Nomand 材质滤镜`（支持 `FlutedGlass` / `Dithering` / `PaperTexture` / `HalftoneDots` / `LensDistortion` 5 款滤镜切换）、`Sora 星空夜幕`（Pass 2 GPU 150 星图）、`Custom 自定义壁纸`（支持 SD 卡图片与网络 URL），完整适配 **暗夜 / 日间柔光（Daylight）** 双主题，并支持基于 FBO 的 GPU `softFocus` 平滑转场。
 - **沉浸式首页与交互组件**：顶栏 5 页签导航、**3D CoverFlow 封面流**、**4 列 GridMap 网格总览**、共享元素封面飞行转场动画、右下角玻璃态 **UnifiedPanel**（`封面 / 视效 / 队列 / 歌词 / 账号` 5 页签）、平台快切气泡 `SwitcherPill`，以及基于 `lblSwitchBacklightOff/On` 的掌机熄屏省电听歌模式。
 
 ### 4. 安全存储与离线单元测试
@@ -200,7 +210,7 @@ FoliaNX/
 
 | 参考来源 | 参考内容与项目内对应位置 |
 | :--- | :--- |
-| **[Folia (`chthollyphile/folia-major`)](https://github.com/chthollyphile/folia-major)** | UI 视觉架构与交互蓝本：8 套歌词舞台主题、4 套背景、UnifiedPanel、3D 封面流与 GridView、SwitcherPill、日/夜配色体系、Folium 2 音源抽象及图标几何规范（`app/source/*.cpp`、`tools/make_icon.py`） |
+| **[Folia (`chthollyphile/folia-major`)](https://github.com/chthollyphile/folia-major)** | UI 视觉架构与交互蓝本：全部 18 套歌词舞台主题、6 套背景引擎（含 5 款 Paper Shaders 滤镜）、整曲编舞引擎、UnifiedPanel、3D 封面流与 GridView、SwitcherPill、日/夜配色体系、Folium 2 音源抽象及图标几何规范（`app/source/*.cpp`、`tools/make_icon.py`） |
 | **`qq-music-api` (v3.3.9)** | QQ 音乐协议对接参考：Android QIMEI 引导、手机 QQ / 微信扫码登录、认证曲库与每日推荐、双段文件名 `UrlGetVkey` 取流降级规则（`core/source/qq_source.cpp`） |
 | **[AMLL / AMLL TTML DB](https://api.amll.dev)** | Apple Music-like Lyrics TTML 逐字歌词规范与在线歌词补全接口（`core/source/amll_lyrics.cpp`、`core/source/lyric_parser.cpp`） |
 | **[OpenSubsonic / Subsonic API v1.16.1](https://opensubsonic.netlify.app/)** | Navidrome `/rest/*` REST 接口、加盐 MD5 鉴权与结构化歌词规范（`core/source/navidrome_source.cpp`） |

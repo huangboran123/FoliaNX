@@ -51,7 +51,7 @@ target_link_options(folia_ovl PRIVATE
 
 set(FOLIANX_APP_NAME "浮叶音乐")
 set(FOLIANX_AUTHOR "huangboran")
-set(FOLIANX_VERSION "v0.1.4")
+set(FOLIANX_VERSION "v0.2.0")
 set(OVL "${CMAKE_CURRENT_BINARY_DIR}/FoliaNX.ovl")
 set(OVL_NACP "${CMAKE_CURRENT_BINARY_DIR}/FoliaNX.nacp")
 

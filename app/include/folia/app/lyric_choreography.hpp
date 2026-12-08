@@ -49,12 +49,48 @@ struct SemanticUnit {
     bool isCjk = false;
 };
 
+// Upstream paragraphStructure.ts 6-class musical paragraph mood & boundary kinds
+enum class ParagraphKind : std::uint8_t {
+    Breath = 0, // Short/sparse breath pause (<=3.5s or <=3 units)
+    Verse  = 1, // Narrative verse baseline
+    Lift   = 2, // Pre-chorus / rising energy (>=2 exclamations or >2.5 units/s)
+    Chorus = 3, // Peak refrain / repeated hook
+    Break  = 4, // Bridge / instrumental break transition
+    Outro  = 5, // Closing final paragraph
+};
+
+enum class ParagraphBoundary : std::uint8_t {
+    SongStart    = 0,
+    TimeGap      = 1,
+    Metadata     = 2,
+    DurationCap  = 3,
+    LineCap      = 4,
+    Intro        = 5,
+    Instrumental = 6,
+};
+
+struct ShotDirective {
+    float energyLevel = 0.5f;     // [0..1] compiled emotional intensity for camera/bloom/particles
+    float cameraZoomBias = 1.0f;  // Target shot framing scale (0.94..1.08)
+    int transitionKind = 0;       // 0: softFocus, 1: ascend, 2: flash, 3: cut
+    bool beatAccent = false;      // Enable strong beat-triggered optical accents on this shot
+};
+
+struct StageCardSpan {
+    bool valid = false;
+    double startSec = 0.0;
+    double endSec = 0.0;
+};
+
 struct ParagraphSpan {
     int startLine = 0;
     int endLine = 0; // inclusive
     double startSec = 0.0;
     double endSec = 0.0;
     bool isChorus = false;
+    ParagraphKind kind = ParagraphKind::Verse;
+    ParagraphBoundary boundary = ParagraphBoundary::SongStart;
+    ShotDirective shot{};
     LumiereRigKind lumiereRig = LumiereRigKind::Astral;
 };
 
@@ -89,6 +125,9 @@ struct SongProgram {
     std::string trackKey;
     std::size_t lineCount = 0;
     std::uint32_t songSeed = 0x5F3759DFu;
+    double gapThresholdSec = 2.0;
+    StageCardSpan introCard{};
+    StageCardSpan outroCard{};
     std::vector<ParagraphSpan> paragraphs;
     std::vector<InterludeSpan> interludes;
     std::vector<FumeLinePlacement> fumeLines;
@@ -98,6 +137,7 @@ struct SongProgram {
     int paragraphForLine(int lineIdx) const;
     const ParagraphSpan* spanForLine(int lineIdx) const;
     const InterludeSpan* activeInterlude(double curSec) const;
+    bool isOutroCardActive(double curSec) const;
 };
 
 // Deterministic hash helpers (FNV-1a 32-bit + unit float [0..1])

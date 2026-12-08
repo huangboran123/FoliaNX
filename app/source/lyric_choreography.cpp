@@ -513,6 +513,10 @@ const InterludeSpan* SongProgram::activeInterlude(double curSec) const {
     return nullptr;
 }
 
+bool SongProgram::isOutroCardActive(double curSec) const {
+    return outroCard.valid && curSec >= outroCard.startSec && curSec <= outroCard.endSec;
+}
+
 SongProgram compileSongProgram(const std::string& trackKey, const LyricDocument& doc, double durationSec) {
     SongProgram prog;
     prog.trackKey = trackKey;
@@ -524,98 +528,238 @@ SongProgram compileSongProgram(const std::string& trackKey, const LyricDocument&
     if (doc.lines.empty()) {
         if (durationSec > 4.0) {
             prog.interludes.push_back({0.0, durationSec, true, false});
+            prog.introCard = {true, 0.0, std::min(6.0, durationSec * 0.35)};
         }
         return prog;
     }
 
-    // 1) Detect intro, mid-song, and outro instrumental interludes
-    if (doc.lines.front().startSec >= 3.0) {
-        prog.interludes.push_back({0.0, doc.lines.front().startSec, true, false});
+    // Build visual renderEndTime per line (clamped to next line start, exact paragraphStructure.ts)
+    const int totalLines = static_cast<int>(doc.lines.size());
+    std::vector<double> renderEnd(static_cast<std::size_t>(totalLines), 0.0);
+    for (int i = 0; i < totalLines; ++i) {
+        const auto& ln = doc.lines[static_cast<std::size_t>(i)];
+        double endT = std::max(ln.endSec, ln.startSec + 0.6);
+        if (i + 1 < totalLines) {
+            endT = std::min(endT, doc.lines[static_cast<std::size_t>(i + 1)].startSec);
+        }
+        renderEnd[static_cast<std::size_t>(i)] = std::max(ln.startSec, endT);
     }
-    for (std::size_t i = 0; i + 1 < doc.lines.size(); ++i) {
-        const double endA = std::max(doc.lines[i].endSec, doc.lines[i].startSec + 0.8);
-        const double startB = doc.lines[i + 1].startSec;
+
+    // 1) Detect intro title card, mid-song interludes, and closing outro credit card
+    if (doc.lines.front().startSec >= 2.2) {
+        prog.introCard = {true, 0.0, doc.lines.front().startSec};
+        if (doc.lines.front().startSec >= 3.0) {
+            prog.interludes.push_back({0.0, doc.lines.front().startSec, true, false});
+        }
+    }
+    for (int i = 0; i + 1 < totalLines; ++i) {
+        const double endA = renderEnd[static_cast<std::size_t>(i)];
+        const double startB = doc.lines[static_cast<std::size_t>(i + 1)].startSec;
         if (startB - endA >= 3.2) {
             prog.interludes.push_back({endA, startB, false, false});
         }
     }
     const double lastEnd = std::max(doc.lines.back().endSec, doc.lines.back().startSec + 2.0);
-    if (durationSec > lastEnd + 3.5) {
-        prog.interludes.push_back({lastEnd, durationSec, false, true});
+    if (durationSec > lastEnd + 2.8) {
+        prog.outroCard = {true, lastEnd + 0.4, durationSec};
+        if (durationSec > lastEnd + 3.5) {
+            prog.interludes.push_back({lastEnd, durationSec, false, true});
+        }
     }
 
-    // 2) Partition lines into musical paragraphs (gaps >= 2.4s, duet speaker shift, or 4..6 lines)
+    // 2) Upstream paragraphStructure.ts adaptive gap threshold: median(positiveGaps) * 2.5 clamped [1.25s, 3.5s]
+    std::vector<double> posGaps;
+    posGaps.reserve(static_cast<std::size_t>(totalLines));
+    for (int i = 1; i < totalLines; ++i) {
+        const double g = doc.lines[static_cast<std::size_t>(i)].startSec - renderEnd[static_cast<std::size_t>(i - 1)];
+        if (g > 0.05) posGaps.push_back(g);
+    }
+    double medianGap = 0.5;
+    if (!posGaps.empty()) {
+        std::sort(posGaps.begin(), posGaps.end());
+        const std::size_t mid = posGaps.size() / 2;
+        medianGap = (posGaps.size() % 2 == 0)
+            ? (posGaps[mid - 1] + posGaps[mid]) * 0.5
+            : posGaps[mid];
+    }
+    const double gapThreshold = std::clamp(medianGap * 2.5, 1.25, 3.5);
+    prog.gapThresholdSec = gapThreshold;
+
+    // 3) Draft raw paragraphs at time gaps or metadata/duet shifts, then recursively split oversized (>6 lines or >18s)
+    struct RawDraft {
+        int startLine = 0;
+        int endLine = 0; // inclusive
+        ParagraphBoundary boundary = ParagraphBoundary::SongStart;
+    };
+
+    auto pushSplitOversized = [&](const RawDraft& draft, std::vector<RawDraft>& out) {
+        constexpr int kMaxLines = 6;
+        constexpr double kMaxDur = 18.0;
+        std::vector<RawDraft> stack;
+        stack.push_back(draft);
+        int guard = 0;
+        while (!stack.empty() && guard++ < 256) {
+            RawDraft cur = stack.back();
+            stack.pop_back();
+            const int len = cur.endLine - cur.startLine + 1;
+            const double dur = renderEnd[static_cast<std::size_t>(cur.endLine)]
+                             - doc.lines[static_cast<std::size_t>(cur.startLine)].startSec;
+            if (len <= kMaxLines && (len <= 1 || dur <= kMaxDur)) {
+                out.push_back(cur);
+                continue;
+            }
+            // Find largest internal gap (candidates in [start+2 .. end-1])
+            int bestSplit = cur.startLine + std::min(4, len - 1);
+            double bestGap = -1.0;
+            for (int cand = cur.startLine + 2; cand <= cur.endLine - 1; ++cand) {
+                const double g = doc.lines[static_cast<std::size_t>(cand)].startSec
+                               - renderEnd[static_cast<std::size_t>(cand - 1)];
+                if (g > bestGap) {
+                    bestGap = g;
+                    bestSplit = cand;
+                }
+            }
+            bestSplit = std::clamp(bestSplit, cur.startLine + 1, cur.endLine);
+            const ParagraphBoundary rightBound = (bestSplit - cur.startLine >= kMaxLines)
+                ? ParagraphBoundary::LineCap
+                : ParagraphBoundary::DurationCap;
+            // Push right first so LIFO stack emits left before right in chronological order
+            stack.push_back({bestSplit, cur.endLine, rightBound});
+            stack.push_back({cur.startLine, bestSplit - 1, cur.boundary});
+        }
+    };
+
+    std::vector<RawDraft> drafts;
+    int curStart = 0;
+    ParagraphBoundary curBoundary = ParagraphBoundary::SongStart;
+    for (int i = 1; i < totalLines; ++i) {
+        const auto& prevLn = doc.lines[static_cast<std::size_t>(i - 1)];
+        const auto& nextLn = doc.lines[static_cast<std::size_t>(i)];
+        const double g = nextLn.startSec - renderEnd[static_cast<std::size_t>(i - 1)];
+        const bool metaShift = (prevLn.isDuetRight != nextLn.isDuetRight) ||
+                               (!prevLn.agentId.empty() && !nextLn.agentId.empty() && prevLn.agentId != nextLn.agentId);
+        if (metaShift || g >= gapThreshold) {
+            pushSplitOversized({curStart, i - 1, curBoundary}, drafts);
+            curStart = i;
+            curBoundary = metaShift ? ParagraphBoundary::Metadata : ParagraphBoundary::TimeGap;
+        }
+    }
+    pushSplitOversized({curStart, totalLines - 1, curBoundary}, drafts);
+
+    // 4) Repeated-line histogram for chorus detection + upstream 6-class ParagraphKind & ShotDirective compilation
     std::unordered_map<std::string, int> normFreq;
     for (const auto& l : doc.lines) {
         const std::string norm = normalizeForChorusCompare(l.text);
         if (norm.size() >= 6) ++normFreq[norm];
     }
 
-    int curStart = 0;
-    for (int i = 0; i < static_cast<int>(doc.lines.size()); ++i) {
-        const bool isLast = (i + 1 == static_cast<int>(doc.lines.size()));
-        bool splitAfter = isLast;
-        if (!isLast) {
-            const auto& a = doc.lines[static_cast<std::size_t>(i)];
-            const auto& b = doc.lines[static_cast<std::size_t>(i + 1)];
-            const double gap = b.startSec - std::max(a.endSec, a.startSec + 0.6);
-            const int len = i - curStart + 1;
-            if (gap >= 2.4 || len >= 5 || (len >= 3 && a.isDuetRight != b.isDuetRight)) {
-                splitAfter = true;
-            }
+    auto countExclamations = [](const std::string& text) -> int {
+        int c = 0;
+        std::size_t i = 0;
+        while (i < text.size()) {
+            const std::uint32_t cp = decodeUtf8(text, i);
+            if (cp == '!' || cp == '?' || cp == 0xFF01 || cp == 0xFF1F || cp == 0x2026) ++c;
         }
-        if (splitAfter) {
-            ParagraphSpan span;
-            span.startLine = curStart;
-            span.endLine = i;
-            span.startSec = doc.lines[static_cast<std::size_t>(curStart)].startSec;
-            span.endSec = std::max(doc.lines[static_cast<std::size_t>(i)].endSec,
-                                   doc.lines[static_cast<std::size_t>(i)].startSec + 1.5);
+        return c;
+    };
 
-            // Detect chorus: repeated lyrics across the song or elevated line density
-            int repeatedLines = 0;
-            for (int k = curStart; k <= i; ++k) {
-                const std::string norm = normalizeForChorusCompare(doc.lines[static_cast<std::size_t>(k)].text);
-                auto it = normFreq.find(norm);
-                if (it != normFreq.end() && it->second >= 2) ++repeatedLines;
-            }
-            const int pCount = i - curStart + 1;
-            const double spanDur = std::max(1.0, span.endSec - span.startSec);
-            const double linesPerMin = static_cast<double>(pCount) * 60.0 / spanDur;
-            span.isChorus = (repeatedLines >= 2) ||
-                            (repeatedLines >= 1 && pCount <= 3) ||
-                            (linesPerMin >= 21.0 && !prog.paragraphs.empty());
+    const int totalParas = static_cast<int>(drafts.size());
+    for (int pIdx = 0; pIdx < totalParas; ++pIdx) {
+        const auto& d = drafts[static_cast<std::size_t>(pIdx)];
+        ParagraphSpan span;
+        span.startLine = d.startLine;
+        span.endLine = d.endLine;
+        span.boundary = d.boundary;
+        span.startSec = doc.lines[static_cast<std::size_t>(d.startLine)].startSec;
+        span.endSec = std::max(renderEnd[static_cast<std::size_t>(d.endLine)],
+                               doc.lines[static_cast<std::size_t>(d.endLine)].startSec + 1.2);
 
-            // Deterministic Lumiere 10-rig assignment (never same rig twice in a row)
-            static constexpr LumiereRigKind kChorusRigs[5] = {
-                LumiereRigKind::Prism,
-                LumiereRigKind::Stage,
-                LumiereRigKind::Zenith,
-                LumiereRigKind::Astral,
-                LumiereRigKind::Wave,
-            };
-            static constexpr LumiereRigKind kVerseRigs[5] = {
-                LumiereRigKind::Botany,
-                LumiereRigKind::Caustic,
-                LumiereRigKind::Optics,
-                LumiereRigKind::Lattice,
-                LumiereRigKind::Motes,
-            };
-            const int pIdx = static_cast<int>(prog.paragraphs.size());
-            const int pick = static_cast<int>(hashUnitFloat(prog.songSeed, 311 + pIdx * 17) * 5.0f) % 5;
-            LumiereRigKind rig = span.isChorus ? kChorusRigs[pick] : kVerseRigs[pick];
-            if (!prog.paragraphs.empty() && prog.paragraphs.back().lumiereRig == rig) {
-                rig = static_cast<LumiereRigKind>(
-                    (static_cast<int>(rig) + 1) % static_cast<int>(LumiereRigKind::Count));
-            }
-            span.lumiereRig = rig;
-
-            for (int k = curStart; k <= i; ++k) {
-                prog.lineToParagraph[static_cast<std::size_t>(k)] = pIdx;
-            }
-            prog.paragraphs.push_back(span);
-            curStart = i + 1;
+        int repeatedLines = 0;
+        int unitCount = 0;
+        int punctCount = 0;
+        for (int k = d.startLine; k <= d.endLine; ++k) {
+            const auto& ln = doc.lines[static_cast<std::size_t>(k)];
+            const std::string norm = normalizeForChorusCompare(ln.text);
+            auto it = normFreq.find(norm);
+            if (it != normFreq.end() && it->second >= 2) ++repeatedLines;
+            unitCount += static_cast<int>(buildCjkSemanticUnits(ln, 12).size());
+            punctCount += countExclamations(ln.text);
         }
+        const int pCount = d.endLine - d.startLine + 1;
+        const double spanDur = std::max(1.0, span.endSec - span.startSec);
+        const double linesPerMin = static_cast<double>(pCount) * 60.0 / spanDur;
+        const double unitsPerSec = static_cast<double>(unitCount) / spanDur;
+
+        span.isChorus = (repeatedLines >= 2) ||
+                        (repeatedLines >= 1 && pCount <= 3) ||
+                        (linesPerMin >= 21.0 && pIdx > 0);
+
+        // Exact upstream classifyParagraph priority: chorus -> break -> outro -> breath -> lift -> verse
+        if (span.isChorus) {
+            span.kind = ParagraphKind::Chorus;
+        } else if (pIdx > 0 && pIdx + 1 < totalParas && d.boundary == ParagraphBoundary::TimeGap && pCount <= 2) {
+            span.kind = ParagraphKind::Break;
+        } else if (pIdx == totalParas - 1 && totalParas > 1) {
+            span.kind = ParagraphKind::Outro;
+        } else if (spanDur <= 3.5 || unitCount <= 3) {
+            span.kind = ParagraphKind::Breath;
+        } else if (punctCount >= 2 || unitsPerSec > 2.5) {
+            span.kind = ParagraphKind::Lift;
+        } else {
+            span.kind = ParagraphKind::Verse;
+        }
+
+        // Compile per-paragraph ShotDirective (camera framing energy, zoom bias, optical transition)
+        switch (span.kind) {
+            case ParagraphKind::Chorus:
+                span.shot = {0.95f, 1.055f, (pIdx & 1) ? 2 : 1, true};
+                break;
+            case ParagraphKind::Lift:
+                span.shot = {0.76f, 1.030f, 1, true};
+                break;
+            case ParagraphKind::Break:
+                span.shot = {0.42f, 0.960f, 3, false};
+                break;
+            case ParagraphKind::Breath:
+                span.shot = {0.32f, 0.980f, 0, false};
+                break;
+            case ParagraphKind::Outro:
+                span.shot = {0.38f, 0.950f, 0, false};
+                break;
+            case ParagraphKind::Verse:
+            default:
+                span.shot = {0.54f, 1.000f, 0, false};
+                break;
+        }
+
+        // Deterministic Lumiere 10-rig assignment (never same rig twice in a row)
+        static constexpr LumiereRigKind kChorusRigs[5] = {
+            LumiereRigKind::Prism,
+            LumiereRigKind::Stage,
+            LumiereRigKind::Zenith,
+            LumiereRigKind::Astral,
+            LumiereRigKind::Wave,
+        };
+        static constexpr LumiereRigKind kVerseRigs[5] = {
+            LumiereRigKind::Botany,
+            LumiereRigKind::Caustic,
+            LumiereRigKind::Optics,
+            LumiereRigKind::Lattice,
+            LumiereRigKind::Motes,
+        };
+        const int pick = static_cast<int>(hashUnitFloat(prog.songSeed, 311 + pIdx * 17) * 5.0f) % 5;
+        LumiereRigKind rig = (span.kind == ParagraphKind::Chorus || span.kind == ParagraphKind::Lift)
+            ? kChorusRigs[pick] : kVerseRigs[pick];
+        if (!prog.paragraphs.empty() && prog.paragraphs.back().lumiereRig == rig) {
+            rig = static_cast<LumiereRigKind>(
+                (static_cast<int>(rig) + 1) % static_cast<int>(LumiereRigKind::Count));
+        }
+        span.lumiereRig = rig;
+
+        for (int k = d.startLine; k <= d.endLine; ++k) {
+            prog.lineToParagraph[static_cast<std::size_t>(k)] = pIdx;
+        }
+        prog.paragraphs.push_back(span);
     }
 
     // 3) Compile full-song Fume 2D editorial magazine world layout

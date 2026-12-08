@@ -178,9 +178,12 @@ void UnifiedPanelRenderer::drawControlsTab(NVGcontext* vg, float x, float y, flo
     const auto dsp = app.audio().getDspParams();
 
     struct Row { std::string label; std::string value; };
+    const bool isCustomBg = (app.backgroundStyle() == BackgroundStyle::Custom);
     std::vector<Row> rows = {
         {"歌词舞台主题", visualizerStyleName(app.visualizerStyle())},
         {"动态背景着色器", backgroundStyleName(app.backgroundStyle())},
+        {isCustomBg ? "重载自定义壁纸" : "漫游纸面滤镜",
+         isCustomBg ? app.customBackgroundLabel() : nomandEffectName(app.nomandEffect())},
         {"偏好音质", audioQualityLabel(app.preferredQuality())},
         {"复古黑胶底噪", dsp.vinylNoise > 0.05f ? "开启 (35%)" : "关闭"},
         {"大堂空间混响", dsp.reverbMix > 0.05f ? "开启 (30%)" : "关闭"},
@@ -189,7 +192,7 @@ void UnifiedPanelRenderer::drawControlsTab(NVGcontext* vg, float x, float y, flo
         {"掌机暗屏省电听歌", app.isScreenOffMode() ? "已熄屏 [-]" : "亮屏 (按 - 熄屏)"},
     };
 
-    const float rowH = 44.0f;
+    const float rowH = 38.0f;
     for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
         float ry = y + static_cast<float>(i) * (rowH + 4.0f);
         bool sel = (selectedItem_ % static_cast<int>(rows.size())) == i;
@@ -433,7 +436,7 @@ void UnifiedPanelRenderer::drawAccountTab(NVGcontext* vg, float x, float y, floa
 
 void UnifiedPanelRenderer::moveFocus(int delta, FoliaAppController& app) {
     const int prev = selectedItem_;
-    int maxIdx = 7;
+    int maxIdx = 8;
     if (app.activePanelTab() == PanelTab::Queue) {
         auto q = app.queueSnapshot();
         maxIdx = q.empty() ? 0 : static_cast<int>(q.size()) - 1;
@@ -460,20 +463,29 @@ void UnifiedPanelRenderer::switchTab(int delta, FoliaAppController& app) {
 void UnifiedPanelRenderer::activateFocused(FoliaAppController& app) {
     switch (app.activePanelTab()) {
         case PanelTab::Controls: {
-            int row = selectedItem_ % 8;
+            int row = selectedItem_ % 9;
             DspParams dsp = app.audio().getDspParams();
             if (row == 0) { app.cycleVisualizerStyle(1); app.playUiSound(UiSound::SliderTick); }
             else if (row == 1) { app.cycleBackgroundStyle(); app.playUiSound(UiSound::SliderTick); }
-            else if (row == 2) { app.cycleAudioQuality(); app.playUiSound(UiSound::Click); }
-            else if (row == 3) { dsp.vinylNoise = dsp.vinylNoise > 0.05f ? 0.0f : 0.35f; app.audio().setDspParams(dsp); app.playUiSound(UiSound::Click); }
-            else if (row == 4) { dsp.reverbMix = dsp.reverbMix > 0.05f ? 0.0f : 0.30f; app.audio().setDspParams(dsp); app.playUiSound(UiSound::Click); }
-            else if (row == 5) { dsp.tapeWow = dsp.tapeWow > 0.05f ? 0.0f : 0.25f; app.audio().setDspParams(dsp); app.playUiSound(UiSound::Click); }
-            else if (row == 6) {
+            else if (row == 2) {
+                if (app.backgroundStyle() == BackgroundStyle::Custom) {
+                    app.reloadCustomBackgroundAsync(true);
+                    app.playUiSound(UiSound::Click);
+                } else {
+                    app.cycleNomandEffect();
+                    app.playUiSound(UiSound::SliderTick);
+                }
+            }
+            else if (row == 3) { app.cycleAudioQuality(); app.playUiSound(UiSound::Click); }
+            else if (row == 4) { dsp.vinylNoise = dsp.vinylNoise > 0.05f ? 0.0f : 0.35f; app.audio().setDspParams(dsp); app.playUiSound(UiSound::Click); }
+            else if (row == 5) { dsp.reverbMix = dsp.reverbMix > 0.05f ? 0.0f : 0.30f; app.audio().setDspParams(dsp); app.playUiSound(UiSound::Click); }
+            else if (row == 6) { dsp.tapeWow = dsp.tapeWow > 0.05f ? 0.0f : 0.25f; app.audio().setDspParams(dsp); app.playUiSound(UiSound::Click); }
+            else if (row == 7) {
                 dsp.eqEnabled = !dsp.eqEnabled;
                 dsp.eqBandsDb = {2.0f, 1.5f, 0.5f, 0.0f, -0.5f, 0.5f, 1.5f, 2.0f, 2.5f, 2.0f};
                 app.audio().setDspParams(dsp);
                 app.playUiSound(UiSound::Click);
-            } else if (row == 7) {
+            } else if (row == 8) {
                 app.playUiSound(UiSound::Click);
                 app.setScreenOffMode(!app.isScreenOffMode());
             }
@@ -559,8 +571,8 @@ bool UnifiedPanelRenderer::handleTouch(float px, float py, float width, float he
         const float relY = py - bodyY;
         switch (app.activePanelTab()) {
             case PanelTab::Controls: {
-                int row = static_cast<int>(relY / 48.0f);
-                if (row >= 0 && row < 8) {
+                int row = static_cast<int>(relY / 42.0f);
+                if (row >= 0 && row < 9) {
                     selectedItem_ = row;
                     activateFocused(app);
                 }

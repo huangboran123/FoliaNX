@@ -1,5 +1,6 @@
 #include "folia/app/lyric_stage_view.hpp"
 #include "folia/app/ui_theme.hpp"
+#include "folia/app/vector_icons.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1216,6 +1217,15 @@ void LyricStageRenderer::onEnterStage() {
     lineEnterTimer_ = 0.0f;
     pendingLinePrime_ = true;
     fumeCamPrimed_ = false;
+    claddaghPrimed_ = false;
+    monetIntroTimer_ = 0.0f;
+    hanabiLastPara_ = -1;
+    hanabiTransTimer_ = 1.0f;
+    metaphorLastCutLine_ = -1;
+    sonnetGlitchAmt_ = 0.0f;
+    sonnetIconPop_ = 0.0f;
+    temperaInkAge_ = -1.0f;
+    nebbiaBreathAge_ = -1.0f;
 }
 
 void LyricStageRenderer::drawStageByStyle(
@@ -1233,21 +1243,29 @@ void LyricStageRenderer::drawStageByStyle(
     const std::optional<Track>& track,
     FoliaAppController& app,
     unsigned int trackSeed,
-    bool hideClassicCover) {
+    bool hideClassicCover,
+    unsigned int bgTexId) {
     // Layer BackgroundStyle overlays when complementary to the active visualizer
     const bool styleHasOwnGeo = (style == VisualizerStyle::Partita ||
                                  style == VisualizerStyle::Cadenza ||
                                  style == VisualizerStyle::Tilt ||
                                  style == VisualizerStyle::Cappella);
-    if (app.backgroundStyle() == BackgroundStyle::Sora &&
-        style != VisualizerStyle::Pendolo &&
-        style != VisualizerStyle::Lumiere) {
+    const bool styleOwnsBackdrop = (style == VisualizerStyle::Pendolo ||
+                                    style == VisualizerStyle::Lumiere ||
+                                    style == VisualizerStyle::Hanabi ||
+                                    style == VisualizerStyle::Metaphor ||
+                                    style == VisualizerStyle::Monet ||
+                                    style == VisualizerStyle::Still ||
+                                    style == VisualizerStyle::Tempera ||
+                                    style == VisualizerStyle::Diorama ||
+                                    style == VisualizerStyle::Nebbia ||
+                                    style == VisualizerStyle::Machi);
+    if (app.backgroundStyle() == BackgroundStyle::Sora && !styleOwnsBackdrop) {
         drawStarfieldLayer(vg, w, h, timeSec, pal, 0.0f);
     } else if (app.backgroundStyle() == BackgroundStyle::Latent &&
                !styleHasOwnGeo &&
                style != VisualizerStyle::Fume &&
-               style != VisualizerStyle::Lumiere &&
-               style != VisualizerStyle::Pendolo) {
+               !styleOwnsBackdrop) {
         drawGeometricLayer(vg, w, h, timeSec, pal, trackSeed, true);
     }
 
@@ -1280,6 +1298,36 @@ void LyricStageRenderer::drawStageByStyle(
             drawGeometricLayer(vg, w, h, timeSec, pal, trackSeed, true);
             drawCappella(vg, w, h, doc, q, curSec, pal, timeSec, app.coverTextureHandle(), track, app);
             break;
+        case VisualizerStyle::Hanabi:
+            drawHanabi(vg, w, h, dtSec, doc, q, curSec, pal, timeSec, track);
+            break;
+        case VisualizerStyle::Metaphor:
+            drawMetaphor(vg, w, h, dtSec, doc, q, curSec, pal, timeSec, track);
+            break;
+        case VisualizerStyle::Claddagh:
+            drawCladdagh(vg, w, h, dtSec, doc, q, curSec, pal, timeSec, track);
+            break;
+        case VisualizerStyle::Monet:
+            drawMonet(vg, w, h, dtSec, doc, q, curSec, pal, bands, timeSec, app.coverTextureHandle(), track);
+            break;
+        case VisualizerStyle::Still:
+            drawStill(vg, w, h, doc, q, pal, track);
+            break;
+        case VisualizerStyle::Sonnet:
+            drawSonnet(vg, w, h, dtSec, doc, q, curSec, pal, timeSec, track, bgTexId);
+            break;
+        case VisualizerStyle::Tempera:
+            drawTempera(vg, w, h, dtSec, doc, q, curSec, pal, timeSec, track);
+            break;
+        case VisualizerStyle::Diorama:
+            drawDiorama(vg, w, h, dtSec, doc, q, curSec, pal, timeSec, track);
+            break;
+        case VisualizerStyle::Nebbia:
+            drawNebbia(vg, w, h, dtSec, doc, q, curSec, pal, timeSec, track);
+            break;
+        case VisualizerStyle::Machi:
+            drawMachi(vg, w, h, dtSec, doc, q, curSec, pal, timeSec, track);
+            break;
         case VisualizerStyle::Count:
             break;
     }
@@ -1294,7 +1342,8 @@ void LyricStageRenderer::draw(
     FoliaAppController& app,
     float chromeAlpha,
     float transitionMix,
-    bool hideClassicCover) {
+    bool hideClassicCover,
+    unsigned int bgTexId) {
     const float p = std::clamp(transitionMix, 0.0f, 1.0f);
     if (p <= 0.002f) return;
 
@@ -1311,10 +1360,28 @@ void LyricStageRenderer::draw(
         ? (std::string(sourceIdKey(track->source)) + ":" + track->id + ":" + track->title)
         : std::string("none");
     if (!songProgram_.valid || trackKey != compiledTrackKey_ || doc.lines.size() != compiledLineCount_) {
+        const bool isRealTrackSwitch = songProgram_.valid && (trackKey != compiledTrackKey_);
         songProgram_ = compileSongProgram(trackKey, doc, track ? track->durationSec : 0.0);
         compiledTrackKey_ = trackKey;
         compiledLineCount_ = doc.lines.size();
         fumeCamPrimed_ = false;
+        claddaghPrimed_ = false;
+        hanabiLastPara_ = -1;
+        metaphorLastCutLine_ = -1;
+        if (isRealTrackSwitch) {
+            trackHandoffTrans_ = 0.0f;
+            monetIntroTimer_ = 0.0f;
+            metaphorInvert_ = 0.0f;
+            metaphorFlood_ = 0.42f;
+            sonnetGlitchAmt_ = 0.0f;
+            sonnetIconPop_ = 0.0f;
+            temperaInkAge_ = -1.0f;
+            nebbiaBreathAge_ = -1.0f;
+            dioramaRippleAge_.fill(-1.0f);
+        }
+    }
+    if (trackHandoffTrans_ < 1.0f) {
+        trackHandoffTrans_ = std::min(1.0f, trackHandoffTrans_ + dt / 0.42f);
     }
 
     // Smooth audio band springs (Folia stiffness=300, damping=30 feel) + real-time drum/beat sync
@@ -1427,9 +1494,183 @@ void LyricStageRenderer::draw(
         prevStyle_ = currentStyle_;
         currentStyle_ = style;
         styleTrans_ = 0.0f;
+        if (style == VisualizerStyle::Monet) monetIntroTimer_ = 0.0f;
+        if (style == VisualizerStyle::Claddagh) claddaghPrimed_ = false;
     }
     if (styleTrans_ < 1.0f) {
         styleTrans_ = std::min(1.0f, styleTrans_ + dt / 0.36f);
+    }
+
+    // Phase 2 runtime motion updates (Hanabi / Metaphor / Claddagh / Monet)
+    {
+        const auto* curParaSpan = (q.activeIndex >= 0) ? songProgram_.spanForLine(q.activeIndex) : nullptr;
+        const int curParaIdx = (q.activeIndex >= 0) ? songProgram_.paragraphForLine(q.activeIndex) : -1;
+        const bool isChorusNow = curParaSpan ? curParaSpan->isChorus : false;
+
+        // (a) Hanabi: rising world drift, paragraph whip/ascend/flash/bloom transitions, beat bursts, chorus bloom weight
+        if (!app.isPlaybackPaused()) {
+            hanabiWorldY_ += dt * (46.0f + smoothBass_ * 26.0f + smoothBeat_ * 22.0f);
+            if (hanabiWorldY_ > 100000.0f) hanabiWorldY_ -= 100000.0f;
+        }
+        if (curParaIdx >= 0 && curParaIdx != hanabiLastPara_) {
+            if (hanabiLastPara_ >= 0) {
+                const std::uint32_t roll = hashMix32(songProgram_.songSeed ^ static_cast<std::uint32_t>(curParaIdx * 1315423911u));
+                int nextKind = 0; // ascend (50% frequency matching chooseHanabiTransition)
+                if (hanabiTransKind_ == 0 || (roll & 1u) != 0u) {
+                    nextKind = (hanabiTransKind_ == 1) ? 2 : ((roll & 2u) ? 1 : 2);
+                }
+                hanabiTransKind_ = nextKind;
+                hanabiTransTimer_ = 0.0f;
+                hanabiRotVel_ += ((curParaIdx & 1) ? 1.0f : -1.0f) * 0.95f;
+            }
+            hanabiLastPara_ = curParaIdx;
+        }
+        if (hanabiTransTimer_ < 1.0f) {
+            const float transDur = (hanabiTransKind_ == 1) ? 0.38f : 0.72f;
+            hanabiTransTimer_ = std::min(1.0f, hanabiTransTimer_ + dt / transDur);
+        }
+        {
+            const float rotAcc = -62.0f * hanabiRot_ - 11.5f * hanabiRotVel_;
+            hanabiRotVel_ += rotAcc * dt;
+            hanabiRot_ = std::clamp(hanabiRot_ + hanabiRotVel_ * dt, -0.35f, 0.35f);
+        }
+        hanabiChorusWeight_ += ((isChorusNow ? 1.0f : 0.0f) - hanabiChorusWeight_) * (1.0f - std::exp(-dt * 4.5f));
+        for (int i = 0; i < 6; ++i) {
+            float& age = hanabiBeatBurstAge_[static_cast<std::size_t>(i)];
+            if (age >= 0.0f) {
+                age += dt;
+                if (age > 1.9f) age = -1.0f;
+            }
+        }
+        if (newBeatEdge && (bands.kickEnergy > 0.36f || bands.downbeatImpact > 0.42f)) {
+            const std::size_t slot = static_cast<std::size_t>(hanabiBurstCursor_ % 6);
+            hanabiBurstCursor_ = (hanabiBurstCursor_ + 1) % 6;
+            const std::uint32_t h = hashMix32(songProgram_.songSeed ^ (bands.beatCount * 2654435761u));
+            hanabiBeatBurstAge_[slot] = 0.0f;
+            hanabiBeatBurstX_[slot] = 0.14f + hashUnitFloat(h, 1) * 0.72f;
+            hanabiBeatBurstY_[slot] = 0.14f + hashUnitFloat(h, 2) * 0.34f;
+        }
+
+        // (b) Metaphor: ink/paper chorus inversion, dramatic cut ink flood, subtle lens cut zoom/tilt
+        const float targetInvert = (isChorusNow && ((curParaIdx & 1) == 0)) ? 1.0f : 0.0f;
+        metaphorInvert_ += (targetInvert - metaphorInvert_) * (1.0f - std::exp(-dt * 4.2f));
+        if (q.activeIndex >= 0 && q.activeIndex != metaphorLastCutLine_) {
+            const bool paraJump = (metaphorLastCutLine_ >= 0) &&
+                (songProgram_.paragraphForLine(q.activeIndex) != songProgram_.paragraphForLine(metaphorLastCutLine_));
+            metaphorLastCutLine_ = q.activeIndex;
+            metaphorFlood_ = std::max(metaphorFlood_, paraJump ? 0.58f : 0.24f);
+            const std::uint32_t mh = hashMix32(songProgram_.songSeed ^ static_cast<std::uint32_t>(q.activeIndex * 2246822519u));
+            metaphorCamZoom_ = 1.022f + hashUnitFloat(mh, 3) * 0.028f;
+            metaphorCamRot_ = (hashUnitFloat(mh, 4) - 0.5f) * 0.036f;
+        }
+        metaphorFlood_ *= std::exp(-dt * 4.8f);
+        metaphorCamZoom_ += (1.0f - metaphorCamZoom_) * (1.0f - std::exp(-dt * 3.8f));
+        metaphorCamRot_ += (0.0f - metaphorCamRot_) * (1.0f - std::exp(-dt * 3.2f));
+
+        // (c) Claddagh: 180-degree ring offset spring (tracks targetPos * PI)
+        const float targetRingAngle = targetPos * kPi;
+        if (!claddaghPrimed_ || std::abs(targetRingAngle - claddaghLineOff_) > kPi * 3.2f) {
+            claddaghLineOff_ = targetRingAngle;
+            claddaghLineVel_ = 0.0f;
+            claddaghPrimed_ = true;
+        } else {
+            const float cAcc = (targetRingAngle - claddaghLineOff_) * 54.0f - claddaghLineVel_ * 14.5f;
+            claddaghLineVel_ += cAcc * dt;
+            claddaghLineOff_ += claddaghLineVel_ * dt;
+        }
+
+        // (d) Monet: smooth staggered poster intro timer
+        if (monetIntroTimer_ < 10.0f) {
+            monetIntroTimer_ = std::min(10.0f, monetIntroTimer_ + dt);
+        }
+
+        // Phase 3 runtime motion updates (Sonnet / Tempera / Diorama / Nebbia / Machi)
+        // (e) Sonnet: beat-punch camera zoom, alternating tilt, treble line lift, glitch tear & icon pop
+        {
+            const float targetZoom = 1.0f + smoothBeat_ * 0.06f + smoothDownbeat_ * 0.05f;
+            sonnetBeatZoom_ += (targetZoom - sonnetBeatZoom_) * (1.0f - std::exp(-dt * 18.0f));
+            const float rotDir = ((bands.beatCount & 1u) != 0u) ? 1.0f : -1.0f;
+            const float targetRot = rotDir * (0.0105f * smoothBeat_ + 0.008f * smoothDownbeat_);
+            sonnetBeatRot_ += (targetRot - sonnetBeatRot_) * (1.0f - std::exp(-dt * 14.0f));
+            sonnetTrebleLift_ += (std::clamp(smoothTreble_ * 1.15f + smoothHihat_ * 0.45f, 0.0f, 1.0f) - sonnetTrebleLift_)
+                * (1.0f - std::exp(-dt * 12.0f));
+            if (lineChanged) {
+                sonnetGlitchAmt_ = std::max(sonnetGlitchAmt_, 0.56f);
+                sonnetIconPop_ = 1.0f;
+            }
+            if (newBeatEdge && bands.downbeatImpact > 0.42f) {
+                sonnetGlitchAmt_ = std::max(sonnetGlitchAmt_, 0.48f + bands.downbeatImpact * 0.34f);
+                sonnetIconPop_ = std::max(sonnetIconPop_, 0.72f);
+            }
+            sonnetGlitchAmt_ *= std::exp(-dt * 8.5f);
+            if (sonnetGlitchAmt_ < 0.005f) sonnetGlitchAmt_ = 0.0f;
+            sonnetIconPop_ *= std::exp(-dt * 7.2f);
+            if (sonnetIconPop_ < 0.005f) sonnetIconPop_ = 0.0f;
+        }
+
+        // (f) Tempera: beat-triggered ink/gouache splash expanding envelope
+        if (temperaInkAge_ >= 0.0f) {
+            temperaInkAge_ += dt;
+            if (temperaInkAge_ > 0.50f) temperaInkAge_ = -1.0f;
+        }
+        if (newBeatEdge && (bands.kickEnergy > 0.34f || bands.snareEnergy > 0.38f || bands.downbeatImpact > 0.40f)) {
+            const std::uint32_t th = hashMix32(songProgram_.songSeed ^ (bands.beatCount * 2246822519u));
+            temperaInkAge_ = 0.0f;
+            temperaInkX_ = 0.16f + hashUnitFloat(th, 1) * 0.68f;
+            temperaInkY_ = 0.18f + hashUnitFloat(th, 2) * 0.62f;
+            temperaInkStrength_ = std::clamp(0.48f + bands.kickEnergy * 0.35f + bands.downbeatImpact * 0.30f, 0.45f, 1.0f);
+        }
+
+        // (g) Diorama: 3D water-mirror concentric beat ripple ring buffer (6 slots, 2.2s lifespan)
+        for (int i = 0; i < 6; ++i) {
+            float& age = dioramaRippleAge_[static_cast<std::size_t>(i)];
+            if (age >= 0.0f) {
+                age += dt;
+                if (age > 2.22f) age = -1.0f;
+            }
+        }
+        if (newBeatEdge && (bands.kickEnergy > 0.28f || bands.downbeatImpact > 0.35f)) {
+            const std::size_t slot = static_cast<std::size_t>(dioramaRippleCursor_ % 6);
+            dioramaRippleCursor_ = (dioramaRippleCursor_ + 1) % 6;
+            const std::uint32_t dh = hashMix32(songProgram_.songSeed ^ (bands.beatCount * 1664525u + 1013904223u));
+            dioramaRippleAge_[slot] = 0.0f;
+            dioramaRippleX_[slot] = 0.18f + hashUnitFloat(dh, 1) * 0.64f;
+            dioramaRippleZ_[slot] = 0.18f + hashUnitFloat(dh, 2) * 0.66f;
+            dioramaRippleStr_[slot] = std::clamp(0.55f + bands.kickEnergy * 0.35f + bands.downbeatImpact * 0.40f, 0.50f, 1.25f);
+        }
+
+        // (h) Nebbia: finger-wipe spotlight cursor gliding smoothly across active lyric line + breath bloom
+        {
+            float targetCx = 0.50f;
+            float targetCy = 0.48f;
+            if (q.activeIndex >= 0 && q.activeIndex < static_cast<int>(doc.lines.size())) {
+                const auto& al = doc.lines[static_cast<std::size_t>(q.activeIndex)];
+                const double lineEnd = resolveLineEndSec(doc, q.activeIndex);
+                const float lp = static_cast<float>(std::clamp((curSec - al.startSec) / std::max(0.35, lineEnd - al.startSec), 0.0, 1.0));
+                targetCx = 0.18f + 0.64f * lp;
+                targetCy = 0.47f + std::sin(lp * kPi) * 0.04f;
+            } else {
+                targetCx = 0.50f + std::sin(timeSec * 0.35f) * 0.22f;
+                targetCy = 0.48f + std::cos(timeSec * 0.28f) * 0.06f;
+            }
+            const float curLerp = 1.0f - std::exp(-dt * 5.2f);
+            nebbiaCursorX_ += (targetCx - nebbiaCursorX_) * curLerp;
+            nebbiaCursorY_ += (targetCy - nebbiaCursorY_) * curLerp;
+            if (lineChanged) {
+                nebbiaBreathAge_ = 0.0f;
+            } else if (nebbiaBreathAge_ >= 0.0f) {
+                nebbiaBreathAge_ += dt;
+                if (nebbiaBreathAge_ > 1.40f) nebbiaBreathAge_ = -1.0f;
+            }
+        }
+
+        // (i) Machi: continuous street pan scroll + warm neon/streetlamp beat pulse
+        if (!app.isPlaybackPaused()) {
+            machiScroll_ += dt;
+            if (machiScroll_ > 10000.0f) machiScroll_ -= 10000.0f;
+        }
+        const float targetLamp = std::clamp(smoothBeat_ * 0.75f + smoothBass_ * 0.45f, 0.0f, 1.0f);
+        machiLampPulse_ += (targetLamp - machiLampPulse_) * (1.0f - std::exp(-dt * 11.0f));
     }
 
     // Step GlowWord kinetic spring pool when Partita/Cadenza is visible
@@ -1481,7 +1722,7 @@ void LyricStageRenderer::draw(
                 nvgTranslate(vg, width * 0.5f, height * 0.5f);
                 nvgScale(vg, outScale, outScale);
                 nvgTranslate(vg, -width * 0.5f, -height * 0.5f);
-                drawStageByStyle(vg, prevStyle_, width, height, dt, timeSec, doc, q, curSec, pal, bands, track, app, trackSeed, hideClassicCover);
+                drawStageByStyle(vg, prevStyle_, width, height, dt, timeSec, doc, q, curSec, pal, bands, track, app, trackSeed, hideClassicCover, bgTexId);
                 nvgRestore(vg);
             }
             if (inAlpha > 0.01f) {
@@ -1492,12 +1733,19 @@ void LyricStageRenderer::draw(
                 nvgTranslate(vg, width * 0.5f, height * 0.5f);
                 nvgScale(vg, inScale, inScale);
                 nvgTranslate(vg, -width * 0.5f, -height * 0.5f);
-                drawStageByStyle(vg, currentStyle_, width, height, dt, timeSec, doc, q, curSec, pal, bands, track, app, trackSeed, hideClassicCover);
+                drawStageByStyle(vg, currentStyle_, width, height, dt, timeSec, doc, q, curSec, pal, bands, track, app, trackSeed, hideClassicCover, bgTexId);
                 nvgRestore(vg);
             }
 
-            // Brief optical soft-focus mist flash bridging the two stages
-            const float veil = std::sin(easeT * kPi) * (pal.isDaylight ? 0.14f : 0.10f) * bodyAlpha;
+            // Real GPU softFocus Kawase blur bridge (upstream styleTransition/softFocus.ts)
+            const float midArc = std::sin(easeT * kPi);
+            if (bgTexId != 0 && midArc > 0.04f) {
+                glFx_.renderSoftFocusBlurPass(
+                    vg, 0.0f, 0.0f, width, height, bgTexId,
+                    8.0f * midArc, 1.0f + 0.022f * midArc,
+                    midArc * (pal.isDaylight ? 0.34f : 0.38f) * bodyAlpha);
+            }
+            const float veil = midArc * (pal.isDaylight ? 0.12f : 0.08f) * bodyAlpha;
             if (veil > 0.005f) {
                 nvgBeginPath(vg);
                 nvgRect(vg, 0.0f, 0.0f, width, height);
@@ -1507,7 +1755,67 @@ void LyricStageRenderer::draw(
                 nvgFill(vg);
             }
         } else {
-            drawStageByStyle(vg, currentStyle_, width, height, dt, timeSec, doc, q, curSec, pal, bands, track, app, trackSeed, hideClassicCover);
+            drawStageByStyle(vg, currentStyle_, width, height, dt, timeSec, doc, q, curSec, pal, bands, track, app, trackSeed, hideClassicCover, bgTexId);
+        }
+
+        // SongProgram compiled closing Outro Credit Card during end-of-song tail (non-Classic/non-Still)
+        if (track && songProgram_.isOutroCardActive(curSec) &&
+            currentStyle_ != VisualizerStyle::Classic &&
+            currentStyle_ != VisualizerStyle::Still &&
+            currentStyle_ != VisualizerStyle::Monet) {
+            const double span = std::max(0.5, songProgram_.outroCard.endSec - songProgram_.outroCard.startSec);
+            const float u = static_cast<float>(std::clamp((curSec - songProgram_.outroCard.startSec) / span, 0.0, 1.0));
+            const float cardA = smoothstep01(0.0f, 0.18f, u) * (1.0f - smoothstep01(0.82f, 1.0f, u)) * bodyAlpha;
+            if (cardA > 0.02f) {
+                const auto ui = makeUiTokens(pal);
+                const float cardW = 420.0f;
+                const float cardH = 112.0f;
+                const float cx = width * 0.5f;
+                const float cy = height * 0.52f;
+                nvgSave(vg);
+                nvgBeginPath(vg);
+                nvgRoundedRect(vg, cx - cardW * 0.5f, cy - cardH * 0.5f, cardW, cardH, 20.0f);
+                nvgFillColor(vg, scaleAlpha(ui.pillBg, 0.78f * cardA));
+                nvgFill(vg);
+                nvgStrokeColor(vg, withAlpha(ui.accent, 0.42f * cardA));
+                nvgStrokeWidth(vg, 1.1f);
+                nvgStroke(vg);
+
+                drawFoliaIcon(vg, FoliaIcon::Sparkles, cx, cy - 30.0f, 9.0f, withAlpha(ui.accent, 0.92f * cardA), 1.5f);
+                setFontSafe(vg, "serif");
+                nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+                nvgFontSize(vg, 22.0f);
+                nvgFillColor(vg, withAlpha(ui.textPrimary, 0.96f * cardA));
+                nvgText(vg, cx, cy + 2.0f, truncateUtf8(track->title, 26).c_str(), nullptr);
+
+                setFontSafe(vg, "sans");
+                nvgFontSize(vg, 13.5f);
+                nvgFillColor(vg, withAlpha(ui.textSecondary, 0.86f * cardA));
+                const std::string sub = track->artist + (track->album.empty() ? "" : ("  ·  " + track->album));
+                nvgText(vg, cx, cy + 31.0f, truncateUtf8(sub, 36).c_str(), nullptr);
+                nvgRestore(vg);
+            }
+        }
+
+        // Subtle GPU softFocus cross-track handoff blur so track switches dissolve smoothly
+        if (trackHandoffTrans_ < 0.995f) {
+            const float ht = smoothstep01(0.0f, 1.0f, trackHandoffTrans_);
+            const float midArc = std::sin(ht * kPi);
+            if (bgTexId != 0 && midArc > 0.04f) {
+                glFx_.renderSoftFocusBlurPass(
+                    vg, 0.0f, 0.0f, width, height, bgTexId,
+                    9.0f * midArc, 1.0f + 0.020f * midArc,
+                    midArc * 0.36f * bodyAlpha);
+            }
+            const float hVeil = midArc * (pal.isDaylight ? 0.14f : 0.10f) * bodyAlpha;
+            if (hVeil > 0.004f) {
+                nvgBeginPath(vg);
+                nvgRect(vg, 0.0f, 0.0f, width, height);
+                nvgFillColor(vg, pal.isDaylight
+                    ? nvgRGBAf(0.98f, 0.98f, 1.0f, hVeil)
+                    : nvgRGBAf(pal.backdrop.r * 0.5f + 0.12f, pal.backdrop.g * 0.5f + 0.12f, pal.backdrop.b * 0.5f + 0.18f, hVeil));
+                nvgFill(vg);
+            }
         }
 
         nvgRestore(vg);
@@ -1532,10 +1840,10 @@ void LyricStageRenderer::draw(
             nvgFillPaint(vg, bSh);
             nvgFill(vg);
 
-            NVGpaint sSh = nvgBoxGradient(vg, width - 256.0f, 27.0f, 228.0f, 38.0f, 19.0f, 14.0f,
+            NVGpaint sSh = nvgBoxGradient(vg, width - 272.0f, 27.0f, 244.0f, 38.0f, 19.0f, 14.0f,
                                           nvgRGBA(15, 23, 42, static_cast<int>(26 * effChrome)), nvgRGBA(15, 23, 42, 0));
             nvgBeginPath(vg);
-            nvgRect(vg, width - 270.0f, 14.0f, 256.0f, 64.0f);
+            nvgRect(vg, width - 286.0f, 14.0f, 272.0f, 64.0f);
             nvgFillPaint(vg, sSh);
             nvgFill(vg);
         }
@@ -1556,10 +1864,10 @@ void LyricStageRenderer::draw(
         nvgFillColor(vg, scaleAlpha(ui.textPrimary, effChrome));
         nvgText(vg, 64.0f, 43.0f, "返回 [B]", nullptr);
 
-        // Style pill top-right (tap or L/R cycles all 8 Folia styles!)
+        // Style pill top-right (tap or L/R cycles all 13 Folia styles!)
         const std::string styleText = std::string(visualizerStyleName(style)) + "  [L/R]";
         nvgBeginPath(vg);
-        nvgRoundedRect(vg, width - 256.0f, 24.0f, 228.0f, 38.0f, 19.0f);
+        nvgRoundedRect(vg, width - 272.0f, 24.0f, 244.0f, 38.0f, 19.0f);
         nvgFillColor(vg, scaleAlpha(ui.pillBg, effChrome));
         nvgFill(vg);
         nvgStrokeColor(vg, withAlpha(ui.accent, 0.45f * effChrome));
@@ -1569,7 +1877,7 @@ void LyricStageRenderer::draw(
         nvgFontSize(vg, 14.0f);
         nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
         nvgFillColor(vg, withAlpha(ui.accent, 0.96f * effChrome));
-        nvgText(vg, width - 142.0f, 43.0f, styleText.c_str(), nullptr);
+        nvgText(vg, width - 150.0f, 43.0f, styleText.c_str(), nullptr);
         nvgRestore(vg);
     }
 
@@ -1640,7 +1948,7 @@ void LyricStageRenderer::draw(
                 const float tw = nvgTextBounds(vg, 0.0f, 0.0f, netTxt.c_str(), nullptr, nullptr);
                 const float pillW = tw + 34.0f;
                 const float pillH = 34.0f;
-                const float pillX = width - 268.0f - pillW;
+                const float pillX = width - 284.0f - pillW;
                 const float pillY = 26.0f;
 
                 nvgBeginPath(vg);

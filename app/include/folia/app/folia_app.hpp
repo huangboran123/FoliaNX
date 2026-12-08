@@ -122,6 +122,19 @@ public:
     BackgroundStyle backgroundStyle() const { return backgroundStyle_; }
     void cycleBackgroundStyle();
 
+    NomandEffect nomandEffect() const { return nomandEffect_; }
+    void cycleNomandEffect();
+
+    // 6th background engine (Custom / upstream Url): local SD wallpaper or HTTPS image URL
+    void reloadCustomBackgroundAsync(bool userTriggered = false);
+    void setCustomBackgroundSource(const std::string& source);
+    std::string customBackgroundSource() const;
+    std::string customBackgroundLabel() const;
+    std::uint64_t customBgRevision() const { return customBgRev_; }
+    int customBgWidth() const { return customBgW_; }
+    int customBgHeight() const { return customBgH_; }
+    const std::vector<std::uint8_t>& customBgRgba() const { return customBgRgba_; }
+
     bool isDaylightMode() const { return daylightMode_; }
     void toggleDaylightMode();
 
@@ -255,12 +268,16 @@ private:
     std::string lastSyncedBgTrackId_;
     float bgPollTimer_ = 0.0f;
     float bgSeekHoldTimer_ = 0.0f;
-    // 60fps interpolated drum/beat envelopes fed by folia-sys IPC v5 telemetry (never steps at 8Hz!)
+    // 60fps interpolated drum/beat & phase-locked BPM envelopes fed by folia-sys IPC v5 telemetry
     float bgKickEnv_ = 0.0f;
     float bgSnareEnv_ = 0.0f;
     float bgHihatEnv_ = 0.0f;
     float bgBeatEnv_ = 0.0f;
     float bgDownbeatEnv_ = 0.0f;
+    float bgBeatPhase_ = 0.0f;
+    float bgEstimatedBpm_ = 120.0f;
+    float bgSinceBeatSec_ = 0.0f;
+    std::uint8_t bgBarBeatIdx_ = 0;
     std::uint32_t bgLastBeatCount_ = 0;
     std::uint32_t cacheLimitMb_ = 512;
     int fgRecoverAttempts_ = 0;
@@ -278,6 +295,7 @@ private:
     PanelTab panelTab_ = PanelTab::Cover;
     VisualizerStyle visualizerStyle_ = VisualizerStyle::Classic;
     BackgroundStyle backgroundStyle_ = BackgroundStyle::Fluid;
+    NomandEffect nomandEffect_ = NomandEffect::FlutedGlass;
     bool daylightMode_ = false;
     bool uiSoundEnabled_ = true;
     bool screenOffMode_ = false;
@@ -291,6 +309,13 @@ private:
     int qrNvgHandle_ = 0;
     std::uint64_t coverSoftRev_ = 0;
     std::vector<std::uint8_t> coverSoftRgba64_; // 64x64x4 RGBA for GL cover-based background shaders
+    std::uint64_t customBgRev_ = 0;
+    int customBgW_ = 0;
+    int customBgH_ = 0;
+    std::vector<std::uint8_t> customBgRgba_;    // <=640px custom SD/URL wallpaper RGBA for 6th BG engine
+    std::string customBgSource_;
+    std::string customBgLoadedLabel_;
+    std::optional<DecodedCoverPixels> pendingCustomBg_;
     std::uint64_t uploadedQrGen_ = 0;
     float qrPollTimer_ = 0.0f;
 

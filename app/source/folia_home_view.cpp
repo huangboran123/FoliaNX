@@ -814,16 +814,39 @@ void FoliaRootView::draw(NVGcontext* vg, float x, float y, float width, float he
         && (app_.visualizerStyle() == VisualizerStyle::Classic)
         && (app_.coverTextureHandle() > 0);
 
-    // 1. Continuous 60fps OpenGL Fluid background with smooth luminance breath between Home and Stage
+    // 1. Continuous 60fps OpenGL Fluid background (skipped completely once settled in low-power Still mode)
     const auto palNow = app_.blendedPalette();
-    const float dim = palNow.isDaylight ? 1.0f : (0.60f + (0.94f - 0.60f) * p);
-    const auto& softCov = app_.coverSoftRgba64();
-    fluid_.render(
-        vg, x, y, width, height,
-        elapsedSec_, palNow, app_.playbackBands(),
-        app_.backgroundStyle(), dim,
-        softCov.size() == 64u * 64u * 4u ? softCov.data() : nullptr,
-        app_.coverSoftRevision());
+    const float targetStillBg = (app_.visualizerStyle() == VisualizerStyle::Still) ? p : 0.0f;
+    stillBgMix_ += (targetStillBg - stillBgMix_) * (1.0f - std::exp(-dt * 11.0f));
+    if (stillBgMix_ > 0.996f && targetStillBg > 0.996f) stillBgMix_ = 1.0f;
+    if (stillBgMix_ < 0.004f && targetStillBg < 0.004f) stillBgMix_ = 0.0f;
+
+    if (stillBgMix_ < 0.996f) {
+        const float dim = palNow.isDaylight ? 1.0f : (0.60f + (0.94f - 0.60f) * p);
+        const auto& softCov = app_.coverSoftRgba64();
+        const auto& custBg = app_.customBgRgba();
+        const bool hasCust = !custBg.empty() && app_.customBgWidth() > 0 && app_.customBgHeight() > 0;
+        fluid_.render(
+            vg, x, y, width, height,
+            elapsedSec_, palNow, app_.playbackBands(),
+            app_.backgroundStyle(), dim,
+            softCov.size() == 64u * 64u * 4u ? softCov.data() : nullptr,
+            app_.coverSoftRevision(),
+            app_.nomandEffect(),
+            hasCust ? custBg.data() : nullptr,
+            app_.customBgWidth(),
+            app_.customBgHeight(),
+            app_.customBgRevision(),
+            dt);
+    }
+    if (stillBgMix_ > 0.004f) {
+        nvgSave(vg);
+        nvgBeginPath(vg);
+        nvgRect(vg, x, y, width, height);
+        nvgFillColor(vg, nvgRGBAf(palNow.backdrop.r, palNow.backdrop.g, palNow.backdrop.b, stillBgMix_));
+        nvgFill(vg);
+        nvgRestore(vg);
+    }
 
     // 2. Layered Home Surface (recedes softly in depth as Stage enters; glides forward on return)
     if (p < 0.996f) {
@@ -848,7 +871,7 @@ void FoliaRootView::draw(NVGcontext* vg, float x, float y, float width, float he
     // 3. Layered Immersive Stage Surface (expands forward into presence on enter; settles down on exit)
     if (p > 0.004f) {
         const float chromeAlpha = app_.isPanelOpen() ? 1.0f : std::clamp(1.0f - (chromeIdleSec_ - 4.0f) * 0.7f, 0.0f, 1.0f);
-        stage_.draw(vg, width, height, dt, elapsedSec_, app_, chromeAlpha, p, classicCoverFlight);
+        stage_.draw(vg, width, height, dt, elapsedSec_, app_, chromeAlpha, p, classicCoverFlight, fluid_.colorTextureId());
     }
 
     // 3.5 Shared-Element Hero Cover Flight (Bottom Dock circle <-> Classic Stage hero album art)
@@ -1672,7 +1695,7 @@ int FoliaRootView::settingsActionCount(int category) const {
     if (category == 0) return 4;
     if (category == 1) return 4;
     if (category == 2) return 5;
-    return 9;
+    return 10;
 }
 
 void FoliaRootView::activateSettingsAction(int category, int actionIdx) {
@@ -1769,18 +1792,29 @@ void FoliaRootView::activateSettingsAction(int category, int actionIdx) {
     if (actionIdx == 0) { app_.cycleAudioQuality(); app_.playUiSound(UiSound::Click); }
     else if (actionIdx == 1) { app_.cycleVisualizerStyle(1); app_.playUiSound(UiSound::SliderTick); }
     else if (actionIdx == 2) { app_.cycleBackgroundStyle(); app_.playUiSound(UiSound::SliderTick); }
-    else if (actionIdx == 3) { app_.toggleDaylightMode(); app_.playUiSound(UiSound::Click); }
-    else if (actionIdx == 4) { app_.toggleUiSound(); }
-    else if (actionIdx == 5) {
+    else if (actionIdx == 3) {
+        if (app_.backgroundStyle() == BackgroundStyle::Custom) {
+            app_.playUiSound(UiSound::Click);
+            brls::Application::getImeManager()->openForText([this](std::string text) {
+                app_.setCustomBackgroundSource(text);
+            }, "自定义背景壁纸路径或图片链接", "留空自动载入 sdmc:/switch/FoliaNX/background.jpg", 256, app_.customBackgroundSource());
+        } else {
+            app_.cycleNomandEffect();
+            app_.playUiSound(UiSound::SliderTick);
+        }
+    }
+    else if (actionIdx == 4) { app_.toggleDaylightMode(); app_.playUiSound(UiSound::Click); }
+    else if (actionIdx == 5) { app_.toggleUiSound(); }
+    else if (actionIdx == 6) {
         if (app_.reconnectBgSysmodule()) {
             app_.playUiSound(UiSound::Click);
         } else {
             app_.playUiSound(UiSound::FocusError);
         }
     }
-    else if (actionIdx == 6) { app_.cycleCacheLimitMb(); app_.playUiSound(UiSound::SliderTick); }
-    else if (actionIdx == 7) { app_.clearAudioCache(); app_.playUiSound(UiSound::Back); }
-    else if (actionIdx == 8) { app_.playUiSound(UiSound::Click); app_.rescanLocalLibraryAsync(); }
+    else if (actionIdx == 7) { app_.cycleCacheLimitMb(); app_.playUiSound(UiSound::SliderTick); }
+    else if (actionIdx == 8) { app_.clearAudioCache(); app_.playUiSound(UiSound::Back); }
+    else if (actionIdx == 9) { app_.playUiSound(UiSound::Click); app_.rescanLocalLibraryAsync(); }
 }
 
 void FoliaRootView::drawSettingsSurface(NVGcontext* vg, float width, float height) {
@@ -1992,10 +2026,13 @@ void FoliaRootView::drawSettingsSurface(NVGcontext* vg, float width, float heigh
         const std::string clearCacheVal = (cCount > 0 || cUsed > 0)
             ? ("点击释放 " + std::to_string(cUsed) + " MB (" + std::to_string(cCount) + " 首)")
             : "当前无缓存文件";
+        const bool isCustomBg = (app_.backgroundStyle() == BackgroundStyle::Custom);
         actions = {
             {"偏好在线音质", audioQualityLabel(app_.preferredQuality()), false},
             {"歌词舞台主题风格", visualizerStyleName(app_.visualizerStyle()), false},
-            {"动态流体背景着色器", backgroundStyleName(app_.backgroundStyle()), false},
+            {"动态背景着色器引擎", backgroundStyleName(app_.backgroundStyle()), false},
+            {isCustomBg ? "自定义壁纸路径 / 链接" : "漫游纸面滤镜 (Nomand)",
+             isCustomBg ? app_.customBackgroundLabel() : nomandEffectName(app_.nomandEffect()), false},
             {"日间 / 夜间配色模式", app_.isDaylightMode() ? "日间柔光" : "深邃暗夜", false},
             {"按键交互音效", app_.isUiSoundEnabled() ? "开启 (Switch 风格)" : "关闭", false},
             {"后台播放模块 (folia-sys)", bgRowVal, false},
@@ -2007,9 +2044,9 @@ void FoliaRootView::drawSettingsSurface(NVGcontext* vg, float width, float heigh
 
     const float btnX = rightX + 18.0f;
     const float btnW = qrMatchesCat ? (rightW - 300.0f) : (rightW - 36.0f);
-    const float btnStartY = hasSummaryCard ? (topY + 128.0f) : (topY + 50.0f);
-    const float btnH = hasSummaryCard ? 52.0f : 44.0f;
-    const float btnStride = hasSummaryCard ? 62.0f : 52.0f;
+    const float btnStartY = hasSummaryCard ? (topY + 128.0f) : (topY + 46.0f);
+    const float btnH = hasSummaryCard ? 52.0f : 40.0f;
+    const float btnStride = hasSummaryCard ? 62.0f : 46.0f;
 
     setSans(vg);
     for (int i = 0; i < static_cast<int>(actions.size()); ++i) {
@@ -2581,7 +2618,7 @@ void FoliaRootView::handleTouchPoint(float px, float py) {
             app_.setSurface(AppSurface::Home);
             return;
         }
-        if (px >= w - 264.0f && px <= w - 20.0f && py >= 18.0f && py <= 66.0f) {
+        if (px >= w - 280.0f && px <= w - 20.0f && py >= 18.0f && py <= 66.0f) {
             app_.cycleVisualizerStyle(1);
             app_.playUiSound(UiSound::SliderTick);
             return;
@@ -2685,9 +2722,9 @@ void FoliaRootView::handleTouchPoint(float px, float py) {
              (settingsCategoryIdx_ == 1 && (qr.provider == QrLoginProvider::QqMobile || qr.provider == QrLoginProvider::QqWechat)));
         const float btnX = rightX + 18.0f;
         const float btnW = qrMatchesCat ? (rightW - 300.0f) : (rightW - 36.0f);
-        const float btnStartY = (settingsCategoryIdx_ == 3) ? (topY + 50.0f) : (topY + 128.0f);
+        const float btnStartY = (settingsCategoryIdx_ == 3) ? (topY + 46.0f) : (topY + 128.0f);
         if (px >= btnX && px <= btnX + btnW && py >= btnStartY && py < topY + contentH - 6.0f) {
-            const float stride = (settingsCategoryIdx_ == 3) ? 52.0f : 62.0f;
+            const float stride = (settingsCategoryIdx_ == 3) ? 46.0f : 62.0f;
             int row = static_cast<int>((py - btnStartY) / stride);
             if (row >= 0 && row < settingsActionCount(settingsCategoryIdx_)) {
                 focusOnSettingsNav_ = false;

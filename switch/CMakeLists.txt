@@ -3,7 +3,7 @@ project(FoliaNXSwitch LANGUAGES C CXX)
 
 set(FOLIANX_APP_NAME "浮叶音乐")
 set(FOLIANX_AUTHOR "huangboran")
-set(FOLIANX_VERSION "v0.1.4")
+set(FOLIANX_VERSION "v0.2.0")
 set(FOLIANX_BOREALIS_DIR "" CACHE PATH "Pinned xfangfang/borealis checkout")
 set(MEDIA_PORTLIBS "$ENV{DEVKITPRO}/portlibs/switch" CACHE PATH "Switch FFmpeg/mbedTLS/FreeType/Mesa portlibs")
 set(GLFW_PORTLIBS "$ENV{DEVKITPRO}/portlibs/switch" CACHE PATH "Switch glfw3 portlibs")
@@ -66,6 +66,9 @@ set(APP_SOURCES
     "${ROOT}/app/source/stage_gl_effects.cpp"
     "${ROOT}/app/source/lyric_choreography.cpp"
     "${ROOT}/app/source/lyric_stage_view.cpp"
+    "${ROOT}/app/source/lyric_stage_phase2.cpp"
+    "${ROOT}/app/source/lyric_stage_phase3.cpp"
+    "${ROOT}/app/source/vector_icons.cpp"
     "${ROOT}/app/source/unified_panel_view.cpp"
     "${ROOT}/app/source/folia_home_view.cpp"
     "${ROOT}/app/source/folia_app.cpp"

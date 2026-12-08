@@ -68,6 +68,7 @@ private:
     float stageMix_ = 0.0f;      // 0.0 = Home, 1.0 = Stage
     float stageMixVel_ = 0.0f;
     float homeLayerAlpha_ = 1.0f;
+    float stillBgMix_ = 0.0f;    // Smooth crossfade into zero-shader solid Still backdrop
 
     // CoverFlow & GridMap / Collection Detail cursors
     int focusedCardIdx_ = 0;

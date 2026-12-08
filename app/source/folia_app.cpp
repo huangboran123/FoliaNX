@@ -16,9 +16,11 @@ extern "C" {
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <thread>
 
@@ -161,14 +163,14 @@ std::vector<Track> deserializeQueueFromBg(const std::string& jsonUtf8) {
 }
 
 // Fast bilinear-ish box downscale to keep Switch GPU texture memory tiny & crisp
-void downscaleRgbaIfNeeded(const unsigned char* src, int w, int h, DecodedCoverPixels& out) {
-    if (w <= kMaxThumbDim && h <= kMaxThumbDim) {
+void downscaleRgbaToMaxDim(const unsigned char* src, int w, int h, int maxDim, DecodedCoverPixels& out) {
+    if (w <= maxDim && h <= maxDim) {
         out.width = w;
         out.height = h;
         out.rgba.assign(src, src + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4);
         return;
     }
-    const float scale = static_cast<float>(kMaxThumbDim) / static_cast<float>(std::max(w, h));
+    const float scale = static_cast<float>(maxDim) / static_cast<float>(std::max(w, h));
     const int dw = std::max(1, static_cast<int>(w * scale));
     const int dh = std::max(1, static_cast<int>(h * scale));
     out.width = dw;
@@ -187,6 +189,23 @@ void downscaleRgbaIfNeeded(const unsigned char* src, int w, int h, DecodedCoverP
             dp[3] = sp[3];
         }
     }
+}
+
+void downscaleRgbaIfNeeded(const unsigned char* src, int w, int h, DecodedCoverPixels& out) {
+    downscaleRgbaToMaxDim(src, w, h, kMaxThumbDim, out);
+}
+
+bool decodeWallpaperToRgba(const std::uint8_t* data, std::size_t size, DecodedCoverPixels& out) {
+    if (!data || size < 12) return false;
+    int w = 0, h = 0, comp = 0;
+    unsigned char* pixels = stbi_load_from_memory(data, static_cast<int>(size), &w, &h, &comp, 4);
+    if (pixels && w > 0 && h > 0) {
+        downscaleRgbaToMaxDim(pixels, w, h, 640, out);
+        stbi_image_free(pixels);
+        return true;
+    }
+    if (pixels) stbi_image_free(pixels);
+    return false;
 }
 
 bool decodeImageToRgba(const std::uint8_t* data, std::size_t size, DecodedCoverPixels& out) {
@@ -388,6 +407,7 @@ bool FoliaAppController::initialize() {
     playWorker_.start(512 * 1024);
     coverWorker_.start(256 * 1024);
     loadVault();
+    reloadCustomBackgroundAsync(false);
 
     audio_.setOnTrackEnded([this]() {
         if (bgConnected_) return;
@@ -503,6 +523,7 @@ int FoliaAppController::lookupOrRequestCover(const std::string& url) {
 void FoliaAppController::tickOnUiThread(NVGcontext* vg, float dtSec) {
     // 1. Upload newly decoded current-track cover, QR image, and up to 2 thumbnail covers per frame
     std::optional<DecodedCoverPixels> incomingCover;
+    std::optional<DecodedCoverPixels> incomingCustomBg;
     std::vector<DecodedCoverPixels> incomingThumbs;
     bool needQrTextureUpdate = false;
     std::uint64_t targetQrGen = 0;
@@ -514,6 +535,10 @@ void FoliaAppController::tickOnUiThread(NVGcontext* vg, float dtSec) {
         if (pendingCover_) {
             incomingCover = std::move(pendingCover_);
             pendingCover_.reset();
+        }
+        if (pendingCustomBg_) {
+            incomingCustomBg = std::move(pendingCustomBg_);
+            pendingCustomBg_.reset();
         }
         for (int i = 0; i < 2 && !pendingThumbCovers_.empty(); ++i) {
             incomingThumbs.push_back(std::move(pendingThumbCovers_.front()));
@@ -561,6 +586,15 @@ void FoliaAppController::tickOnUiThread(NVGcontext* vg, float dtSec) {
             }
         }
         ++coverSoftRev_;
+    }
+
+    if (incomingCustomBg && incomingCustomBg->width > 0 && incomingCustomBg->height > 0 &&
+        incomingCustomBg->rgba.size() == static_cast<std::size_t>(incomingCustomBg->width) * static_cast<std::size_t>(incomingCustomBg->height) * 4) {
+        customBgW_ = incomingCustomBg->width;
+        customBgH_ = incomingCustomBg->height;
+        customBgRgba_ = std::move(incomingCustomBg->rgba);
+        customBgLoadedLabel_ = incomingCustomBg->url;
+        ++customBgRev_;
     }
 
     if (vg) {
@@ -663,6 +697,12 @@ void FoliaAppController::pollBgServiceOnUi(float dtSec) {
     bgHihatEnv_    *= std::exp(-dt * 13.0f);
     bgBeatEnv_     *= std::exp(-dt * 6.5f);
     bgDownbeatEnv_ *= std::exp(-dt * 4.2f);
+    bgSinceBeatSec_ = std::min(4.0f, bgSinceBeatSec_ + dt);
+    if (static_cast<BgPlayState>(bgStatus_.playState) == BgPlayState::Playing) {
+        const float period = 60.0f / std::clamp(bgEstimatedBpm_, 68.0f, 180.0f);
+        bgBeatPhase_ += dt / period;
+        while (bgBeatPhase_ >= 1.0f) bgBeatPhase_ -= 1.0f;
+    }
 
     if (bgSeekHoldTimer_ > 0.0f) {
         bgSeekHoldTimer_ = std::max(0.0f, bgSeekHoldTimer_ - dtSec);
@@ -692,8 +732,21 @@ void FoliaAppController::pollBgServiceOnUi(float dtSec) {
         bgBeatEnv_     = std::max(bgBeatEnv_, std::clamp(st.beatImpact, 0.0f, 1.0f));
         bgDownbeatEnv_ = std::max(bgDownbeatEnv_, std::clamp(st.downbeatImpact, 0.0f, 1.0f));
         if (st.beatCount != bgLastBeatCount_) {
+            const std::uint32_t deltaBeats = (st.beatCount > bgLastBeatCount_) ? (st.beatCount - bgLastBeatCount_) : 1u;
             bgLastBeatCount_ = st.beatCount;
             bgBeatEnv_ = std::max(bgBeatEnv_, 0.55f);
+            if (bgSinceBeatSec_ >= 0.24f && bgSinceBeatSec_ <= 1.80f && deltaBeats <= 2u) {
+                float instBpm = (60.0f * static_cast<float>(deltaBeats)) / bgSinceBeatSec_;
+                while (instBpm < 68.0f) instBpm *= 2.0f;
+                while (instBpm > 180.0f) instBpm *= 0.5f;
+                bgEstimatedBpm_ += (std::clamp(instBpm, 68.0f, 180.0f) - bgEstimatedBpm_) * 0.25f;
+            }
+            bgSinceBeatSec_ = 0.0f;
+            bgBarBeatIdx_ = static_cast<std::uint8_t>((bgBarBeatIdx_ + deltaBeats) % 4u);
+            const float phaseErr = (bgBeatPhase_ > 0.5f) ? (1.0f - bgBeatPhase_) : -bgBeatPhase_;
+            bgBeatPhase_ += phaseErr * 0.50f;
+            if (bgBeatPhase_ < 0.0f) bgBeatPhase_ += 1.0f;
+            if (bgBeatPhase_ >= 1.0f) bgBeatPhase_ -= 1.0f;
         }
     }
 
@@ -858,6 +911,10 @@ AudioBands FoliaAppController::playbackBands() const {
         b.hihatEnergy = bgHihatEnv_;
         b.beatImpact = bgBeatEnv_;
         b.downbeatImpact = bgDownbeatEnv_;
+        b.vocalEnergy = std::clamp(bgStatus_.midEnergy * 0.85f + bgSnareEnv_ * 0.15f, 0.0f, 1.0f);
+        b.bpm = bgEstimatedBpm_;
+        b.beatPhase = bgBeatPhase_;
+        b.barBeatIndex = bgBarBeatIdx_;
         b.beatCount = bgLastBeatCount_;
         for (std::size_t i = 0; i < AudioBands::kSpectrumBins; ++i) {
             const float u = static_cast<float>(i) / static_cast<float>(AudioBands::kSpectrumBins - 1);
@@ -1054,11 +1111,126 @@ void FoliaAppController::cycleVisualizerStyle(int delta) {
     int v = (static_cast<int>(visualizerStyle_) + delta) % kVisualizerStyleCount;
     if (v < 0) v += kVisualizerStyleCount;
     visualizerStyle_ = static_cast<VisualizerStyle>(v);
+    saveVault();
 }
 
 void FoliaAppController::cycleBackgroundStyle() {
     int v = (static_cast<int>(backgroundStyle_) + 1) % kBackgroundStyleCount;
     backgroundStyle_ = static_cast<BackgroundStyle>(v);
+    if (backgroundStyle_ == BackgroundStyle::Custom && customBgRgba_.empty()) {
+        reloadCustomBackgroundAsync(false);
+    }
+    saveVault();
+}
+
+void FoliaAppController::cycleNomandEffect() {
+    int v = (static_cast<int>(nomandEffect_) + 1) % kNomandEffectCount;
+    nomandEffect_ = static_cast<NomandEffect>(v);
+    saveVault();
+}
+
+void FoliaAppController::setCustomBackgroundSource(const std::string& source) {
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        customBgSource_ = source;
+    }
+    saveVault();
+    reloadCustomBackgroundAsync(true);
+}
+
+std::string FoliaAppController::customBackgroundSource() const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return customBgSource_;
+}
+
+std::string FoliaAppController::customBackgroundLabel() const {
+    if (!customBgLoadedLabel_.empty()) return customBgLoadedLabel_;
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (!customBgSource_.empty()) return customBgSource_;
+    return "sdmc:/switch/FoliaNX/background.jpg";
+}
+
+void FoliaAppController::reloadCustomBackgroundAsync(bool userTriggered) {
+    std::string configured;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        configured = customBgSource_;
+    }
+    coverWorker_.post([this, configured, userTriggered]() {
+        std::vector<std::uint8_t> bytes;
+        std::string label;
+
+        auto tryReadFile = [&](const std::string& path) -> bool {
+            std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+            if (!ifs) return false;
+            const auto sz = ifs.tellg();
+            if (sz < 16 || sz > 12 * 1024 * 1024) return false;
+            ifs.seekg(0, std::ios::beg);
+            bytes.resize(static_cast<std::size_t>(sz));
+            if (!ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+                bytes.clear();
+                return false;
+            }
+            const auto slash = path.find_last_of("/\\");
+            label = (slash != std::string::npos) ? path.substr(slash + 1) : path;
+            return true;
+        };
+
+        bool loaded = false;
+        if (!configured.empty()) {
+            if ((configured.rfind("http://", 0) == 0 || configured.rfind("https://", 0) == 0) && http_) {
+                HttpRequest req;
+                req.method = "GET";
+                req.url = configured;
+                req.timeoutMs = 8000;
+                auto resp = http_->send(req);
+                if (resp.ok() && resp.body.size() >= 16 && resp.body.size() <= 12 * 1024 * 1024) {
+                    bytes.assign(resp.body.begin(), resp.body.end());
+                    label = "网络自定义壁纸";
+                    loaded = true;
+                }
+            } else {
+                loaded = tryReadFile(configured);
+            }
+        }
+
+        if (!loaded) {
+            static const char* kCandidates[] = {
+                "sdmc:/switch/FoliaNX/background.jpg",
+                "sdmc:/switch/FoliaNX/background.png",
+                "sdmc:/switch/FoliaNX/background.jpeg",
+                "sdmc:/switch/FoliaNX/bg.jpg",
+                "sdmc:/switch/FoliaNX/bg.png",
+                "sdmc:/music/background.jpg",
+                "sdmc:/music/background.png",
+            };
+            for (const char* p : kCandidates) {
+                if (tryReadFile(p)) {
+                    loaded = true;
+                    break;
+                }
+            }
+        }
+
+        if (loaded && !bytes.empty()) {
+            DecodedCoverPixels decoded;
+            decoded.url = label;
+            if (decodeWallpaperToRgba(bytes.data(), bytes.size(), decoded) ||
+                decodeImageToRgba(bytes.data(), bytes.size(), decoded)) {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                pendingCustomBg_ = std::move(decoded);
+                if (userTriggered) {
+                    statusBanner_ = "已载入自定义背景: " + label;
+                }
+                return;
+            }
+        }
+
+        if (userTriggered) {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            statusBanner_ = "未找到壁纸，请放入 sdmc:/switch/FoliaNX/background.jpg 或输入图片链接";
+        }
+    });
 }
 
 void FoliaAppController::toggleDaylightMode() {
@@ -2005,6 +2177,11 @@ void FoliaAppController::saveVault() {
     j["quality"] = static_cast<int>(preferredQuality_);
     j["visualizer"] = static_cast<int>(visualizerStyle_);
     j["background"] = static_cast<int>(backgroundStyle_);
+    j["nomand_effect"] = static_cast<int>(nomandEffect_);
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        j["custom_bg_source"] = customBgSource_;
+    }
     j["daylight"] = daylightMode_;
     j["ui_sound"] = uiSoundEnabled_;
     j["lyric_offset_ms"] = lyricOffsetMs_;
@@ -2053,6 +2230,11 @@ void FoliaAppController::loadVault() {
     preferredQuality_ = static_cast<AudioQuality>(std::clamp(jsonInt(j, "quality", 2), 0, 4));
     visualizerStyle_ = static_cast<VisualizerStyle>(std::clamp(jsonInt(j, "visualizer", 0), 0, kVisualizerStyleCount - 1));
     backgroundStyle_ = static_cast<BackgroundStyle>(std::clamp(jsonInt(j, "background", 0), 0, kBackgroundStyleCount - 1));
+    nomandEffect_ = static_cast<NomandEffect>(std::clamp(jsonInt(j, "nomand_effect", 0), 0, kNomandEffectCount - 1));
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        customBgSource_ = jsonStr(j, "custom_bg_source");
+    }
     daylightMode_ = jsonBool(j, "daylight", false);
     if (daylightMode_) {
         targetPalette_ = ColorExtractor::defaultPalette(true);
