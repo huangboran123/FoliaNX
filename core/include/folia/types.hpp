@@ -122,6 +122,7 @@ struct StreamInfo {
 struct AccountProfile {
     SourceId source = SourceId::Netease;
     bool loggedIn = false;
+    bool authExpired = false;
     std::string userId;
     std::string nickname;
     std::string avatarUrl;

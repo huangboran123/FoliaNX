@@ -34,7 +34,7 @@ public:
         const HttpRequest& request,
         std::function<bool(int statusCode, std::int64_t contentLength, std::int64_t totalRangeSize)> onHeaders,
         std::function<bool(const std::uint8_t* data, std::size_t size)> onChunk,
-        std::function<bool()> isAborted = {});
+        std::function<bool()> isAborted = {}) override;
 
 private:
     bool ensureNetworkReady();

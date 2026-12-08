@@ -1855,12 +1855,12 @@ void FoliaRootView::drawSettingsSurface(NVGcontext* vg, float width, float heigh
     nvgFillColor(vg, ui.textSecondary);
     nvgText(vg, leftX + 18.0f, topY + 14.0f, "账号与系统设置", nullptr);
 
-    struct CatItem { std::string title; std::string sub; bool online = false; };
+    struct CatItem { std::string title; std::string sub; bool online = false; bool expired = false; };
     std::vector<CatItem> cats = {
-        {"网易云音乐", ncm.loggedIn ? ("已登录 · " + ncm.nickname) : "未登录 · 点击扫码", ncm.loggedIn},
-        {"QQ 音乐", qq.loggedIn ? ("已登录 · " + qq.nickname) : "未登录 · QQ/微信扫码", qq.loggedIn},
-        {"Navidrome 自建库", nav.loggedIn ? ("已连接 · " + nav.nickname) : "OpenSubsonic 直连配置", nav.loggedIn},
-        {"播放与显示偏好", std::string(audioQualityLabel(app_.preferredQuality())) + " · " + visualizerStyleName(app_.visualizerStyle()), false},
+        {"网易云音乐", ncm.authExpired ? "登录已过期 · 请重新扫码" : (ncm.loggedIn ? ("已登录 · " + ncm.nickname) : "未登录 · 点击扫码"), ncm.loggedIn, ncm.authExpired},
+        {"QQ 音乐", qq.authExpired ? "登录已过期 · 请重新扫码" : (qq.loggedIn ? ("已登录 · " + qq.nickname) : "未登录 · QQ/微信扫码"), qq.loggedIn, qq.authExpired},
+        {"Navidrome 自建库", nav.loggedIn ? ("已连接 · " + nav.nickname) : "OpenSubsonic 直连配置", nav.loggedIn, false},
+        {"播放与显示偏好", std::string(audioQualityLabel(app_.preferredQuality())) + " · " + visualizerStyleName(app_.visualizerStyle()), false, false},
     };
 
     const float catH = 68.0f;
@@ -1884,9 +1884,11 @@ void FoliaRootView::drawSettingsSurface(NVGcontext* vg, float width, float heigh
 
         nvgBeginPath(vg);
         nvgCircle(vg, leftX + 26.0f, ry + 22.0f, 4.5f);
-        nvgFillColor(vg, cats[i].online
-            ? (ui.isDaylight ? nvgRGB(22, 163, 74) : nvgRGB(82, 214, 138))
-            : (ui.isDaylight ? nvgRGBA(15, 23, 42, 65) : nvgRGBA(255, 255, 255, 65)));
+        nvgFillColor(vg, cats[i].expired
+            ? nvgRGB(239, 68, 68)
+            : (cats[i].online
+                ? (ui.isDaylight ? nvgRGB(22, 163, 74) : nvgRGB(82, 214, 138))
+                : (ui.isDaylight ? nvgRGBA(15, 23, 42, 65) : nvgRGBA(255, 255, 255, 65))));
         nvgFill(vg);
 
         nvgFontSize(vg, 15.5f);
@@ -1940,16 +1942,27 @@ void FoliaRootView::drawSettingsSurface(NVGcontext* vg, float width, float heigh
         std::string sumMain;
         std::string sumSub;
         bool sumOnline = false;
+        bool sumExpired = false;
         if (settingsCategoryIdx_ == 0) {
             sumOnline = ncm.loggedIn;
-            sumMain = ncm.loggedIn ? ("当前登录：" + ncm.nickname + "  (" + ncm.statusText + ")") : "当前状态：未登录网易云音乐";
-            sumSub = ncm.loggedIn ? ("UID: " + ncm.userId + " · 已同步我喜欢、自建/收藏歌单、收藏专辑与日推")
-                                  : "支持手机网易云扫码或粘贴 MUSIC_U，登录后自动加载个人曲库";
+            sumExpired = ncm.authExpired;
+            sumMain = ncm.authExpired
+                ? ("授权已过期：" + ncm.nickname + "  (请重新扫码恢复 VIP)")
+                : (ncm.loggedIn ? ("当前登录：" + ncm.nickname + "  (" + ncm.statusText + ")") : "当前状态：未登录网易云音乐");
+            sumSub = ncm.authExpired
+                ? "网易云 Cookie 已失效，当前 VIP 歌曲将仅能试听，请点击下方重新扫码登录"
+                : (ncm.loggedIn ? ("UID: " + ncm.userId + " · 已同步我喜欢、自建/收藏歌单、收藏专辑与日推")
+                                : "支持手机网易云扫码或粘贴 MUSIC_U，登录后自动加载个人曲库");
         } else if (settingsCategoryIdx_ == 1) {
             sumOnline = qq.loggedIn;
-            sumMain = qq.loggedIn ? ("当前登录：" + qq.nickname + "  (" + qq.statusText + ")") : "当前状态：未登录 QQ 音乐";
-            sumSub = qq.loggedIn ? ("账号 ID: " + qq.userId + " · 已启用 QIMEI + encryptUin，支持我喜欢/自建/收藏歌单与专辑")
-                                 : "推荐使用手机 QQ 扫码或微信扫码（自动获取 encryptUin 与我喜欢/收藏歌单）";
+            sumExpired = qq.authExpired;
+            sumMain = qq.authExpired
+                ? ("授权已过期：" + qq.nickname + "  (请重新扫码恢复绿钻)")
+                : (qq.loggedIn ? ("当前登录：" + qq.nickname + "  (" + qq.statusText + ")") : "当前状态：未登录 QQ 音乐");
+            sumSub = qq.authExpired
+                ? "QQ 音乐登录凭据已过期（静默续期未生效），VIP 歌曲将回退 60 秒试听，请重新扫码（建议微信扫码支持自动续期）"
+                : (qq.loggedIn ? ("账号 ID: " + qq.userId + " · 已启用 QIMEI + encryptUin，支持自动续期与完整曲库")
+                               : "推荐使用微信扫码（支持自动续期）或手机 QQ 扫码登录");
         } else {
             sumOnline = nav.loggedIn;
             sumMain = nav.loggedIn ? ("已连接 Navidrome · 用户 " + nav.nickname) : "尚未连接到 Navidrome / Subsonic 服务器";
@@ -1958,9 +1971,9 @@ void FoliaRootView::drawSettingsSurface(NVGcontext* vg, float width, float heigh
 
         nvgBeginPath(vg);
         nvgRoundedRect(vg, rightX + 18.0f, topY + 48.0f, rightW - 36.0f, 64.0f, 13.0f);
-        nvgFillColor(vg, sumOnline ? ui.itemActiveBg : ui.itemBg);
+        nvgFillColor(vg, sumExpired ? nvgRGBA(239, 68, 68, ui.isDaylight ? 28 : 42) : (sumOnline ? ui.itemActiveBg : ui.itemBg));
         nvgFill(vg);
-        nvgStrokeColor(vg, sumOnline ? ui.accent : ui.border);
+        nvgStrokeColor(vg, sumExpired ? nvgRGB(239, 68, 68) : (sumOnline ? ui.accent : ui.border));
         nvgStroke(vg);
 
         float sumTextX = rightX + 34.0f;
@@ -2346,9 +2359,10 @@ void FoliaRootView::drawBottomDock(NVGcontext* vg, float width, float height, bo
         } else if (ns == BgNetState::NetError) {
             badgeTxt = "网络异常";
             dotCol = nvgRGB(239, 68, 68);
-        } else if (ns == BgNetState::Streaming && spd > 0 && bufPct < 98) {
+        } else if (ns == BgNetState::Streaming && (spd > 0 || (app_.cacheLimitMb() > 0 && bufPct < 100))) {
             char b[48];
-            std::snprintf(b, sizeof(b), "缓冲 %u%% · %uKB/s", bufPct, spd);
+            if (spd > 0) std::snprintf(b, sizeof(b), "缓存 %u%% · %uKB/s", bufPct, spd);
+            else std::snprintf(b, sizeof(b), "缓存 %u%%", bufPct);
             badgeTxt = b;
             dotCol = ui.accent;
         }

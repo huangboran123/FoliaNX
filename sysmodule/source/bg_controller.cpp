@@ -379,16 +379,19 @@ void* BgServiceController::workerEntry(void* arg) {
 
 void BgServiceController::workerLoop() {
     auto lastGamePoll = std::chrono::steady_clock::now() - std::chrono::seconds(3);
+    auto lastSessionKeepAlive = std::chrono::steady_clock::now();
 
     for (;;) {
         std::function<void()> task;
         bool doGameVolPoll = false;
+        bool doSessionKeepAlive = false;
         {
             std::unique_lock<std::mutex> lock(workerMutex_);
             workerCv_.wait_for(lock, std::chrono::milliseconds(2500), [this]() {
                 return stopping_.load(std::memory_order_acquire) ||
                        !workerQueue_.empty() ||
-                       gameVolWake_.load(std::memory_order_acquire);
+                       gameVolWake_.load(std::memory_order_acquire) ||
+                       vaultCookieSaveDirty_.load(std::memory_order_acquire);
             });
             if (stopping_.load(std::memory_order_acquire) && workerQueue_.empty()) break;
 
@@ -402,6 +405,10 @@ void BgServiceController::workerLoop() {
                 lastGamePoll = now;
                 doGameVolPoll = true;
             }
+            if (std::chrono::duration_cast<std::chrono::seconds>(now - lastSessionKeepAlive).count() >= 2700) {
+                lastSessionKeepAlive = now;
+                doSessionKeepAlive = true;
+            }
         }
 
         if (doGameVolPoll && !stopping_.load(std::memory_order_acquire)) {
@@ -410,10 +417,26 @@ void BgServiceController::workerLoop() {
                 if (stateSaveDirty_.exchange(false, std::memory_order_acq_rel)) {
                     saveBgState();
                 }
+                if (vaultCookieSaveDirty_.exchange(false, std::memory_order_acq_rel)) {
+                    saveRefreshedCookiesToVault();
+                }
             } catch (const std::exception& e) {
                 logCtrlDiag("poll_save", e.what());
             } catch (...) {
                 logCtrlDiag("poll_save", "unknown exception");
+            }
+        }
+        if (doSessionKeepAlive && !stopping_.load(std::memory_order_acquire)) {
+            try {
+                if (neteaseSource_) neteaseSource_->ensureSessionFresh(false);
+                if (qqSource_) qqSource_->ensureSessionFresh(false);
+                if (vaultCookieSaveDirty_.exchange(false, std::memory_order_acq_rel)) {
+                    saveRefreshedCookiesToVault();
+                }
+            } catch (const std::exception& e) {
+                logCtrlDiag("keepalive", e.what());
+            } catch (...) {
+                logCtrlDiag("keepalive", "unknown exception");
             }
         }
         if (task) {
@@ -455,6 +478,14 @@ bool BgServiceController::init() {
 #endif
 
     cache_.init("sdmc:/switch/FoliaNX/cache");
+
+    // Persist silently rotated NetEase/QQ tokens back to vault.fnx across Switch sleep/wake cycles
+    auto markCookiesDirty = [this]() {
+        vaultCookieSaveDirty_.store(true, std::memory_order_release);
+        workerCv_.notify_one();
+    };
+    neteaseSource_->setOnCredentialUpdated(markCookiesDirty);
+    qqSource_->setOnCredentialUpdated(markCookiesDirty);
 
     audio_.setOnTrackEnded([this]() {
         BgLoopMode mode;
@@ -529,6 +560,32 @@ void BgServiceController::loadVaultLockedOrAsync() {
     std::lock_guard<std::mutex> lock(stateMutex_);
     preferredQuality_ = static_cast<AudioQuality>(std::clamp(jsonInt(j, "quality", 2), 0, 4));
     lyricOffsetMs_ = jsonInt(j, "lyric_offset_ms", 0);
+}
+
+void BgServiceController::saveRefreshedCookiesToVault() {
+    auto plain = CredentialVault::loadEncryptedFile(kVaultPath, kVaultLocalKey);
+    if (!plain) return;
+    auto j = json::parse(*plain, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return;
+
+    bool changed = false;
+    if (neteaseSource_) {
+        const std::string nc = neteaseSource_->getAuthCookie();
+        if (!nc.empty() && jsonStr(j, "netease_cookie") != nc) {
+            j["netease_cookie"] = nc;
+            changed = true;
+        }
+    }
+    if (qqSource_) {
+        const std::string qc = qqSource_->getAuthCookie();
+        if (!qc.empty() && jsonStr(j, "qq_cookie") != qc) {
+            j["qq_cookie"] = qc;
+            changed = true;
+        }
+    }
+    if (changed) {
+        CredentialVault::saveEncryptedFile(kVaultPath, j.dump(), kVaultLocalKey);
+    }
 }
 
 void BgServiceController::reloadVaultAsync() {
@@ -868,9 +925,9 @@ void BgServiceController::resolveAndStartTrack(
             ? (urlExpired ? BgNetState::RefreshingUrl : BgNetState::Reconnecting)
             : BgNetState::ResolvingUrl);
 
-        // Refresh vault lazily if online track & source not yet logged in
+        // Refresh vault lazily only if online source hasn't loaded credentials yet
         auto src = registry_.get(track.source);
-        if (src && !src->getAccount().loggedIn) {
+        if (src && src->getAuthCookie().empty()) {
             loadVaultLockedOrAsync();
         }
     } else {
@@ -907,13 +964,20 @@ void BgServiceController::resolveAndStartTrack(
     }
 
     {
+        const AccountProfile acc = src->getAccount();
         std::lock_guard<std::mutex> lock(stateMutex_);
         currentStream_ = stream;
-        statusMessage_ = std::string(sourceDisplayName(track.source)) + " · " + audioQualityLabel(stream.actualQuality);
+        if (stream.isTrial) {
+            statusMessage_ = acc.authExpired
+                ? (std::string(sourceDisplayName(track.source)) + " · 登录已过期，仅试听（请重新扫码）")
+                : (std::string(sourceDisplayName(track.source)) + " · 试听片段（需 VIP 会员）");
+        } else {
+            statusMessage_ = std::string(sourceDisplayName(track.source)) + " · " + audioQualityLabel(stream.actualQuality);
+        }
     }
 
     BgStreamCacheOptions cacheOpt;
-    if (track.source != SourceId::Local && !cacheKey.empty() && startPosSec <= 0.25 &&
+    if (track.source != SourceId::Local && !cacheKey.empty() &&
         !stream.isTrial && cache_.limitMb() > 0) {
         cacheOpt.cache = &cache_;
         cacheOpt.cacheKey = cacheKey;

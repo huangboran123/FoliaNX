@@ -406,6 +406,14 @@ bool FoliaAppController::initialize() {
     ioWorker_.start(512 * 1024);
     playWorker_.start(512 * 1024);
     coverWorker_.start(256 * 1024);
+
+    // Automatically persist rotated NetEase/QQ session tokens back to vault.fnx and hot-sync folia-sys!
+    auto onAuthRotated = [this]() {
+        ioWorker_.post([this]() { saveVault(); });
+    };
+    neteaseSource_->setOnCredentialUpdated(onAuthRotated);
+    qqSource_->setOnCredentialUpdated(onAuthRotated);
+
     loadVault();
     reloadCustomBackgroundAsync(false);
 
@@ -662,6 +670,16 @@ void FoliaAppController::tickOnUiThread(NVGcontext* vg, float dtSec) {
     if (bgConnected_) {
         pollBgServiceOnUi(dtSec);
     }
+
+    // 5. Periodic session keep-alive every 45 min (matches upstream keepQqSessionFresh before 6h expiry window)
+    sessionKeepAliveTimer_ += dtSec;
+    if (sessionKeepAliveTimer_ >= 2700.0f) {
+        sessionKeepAliveTimer_ = 0.0f;
+        ioWorker_.post([this]() {
+            neteaseSource_->ensureSessionFresh(false);
+            qqSource_->ensureSessionFresh(false);
+        });
+    }
 }
 
 void FoliaAppController::importBgQueueSnapshot() {
@@ -719,11 +737,17 @@ void FoliaAppController::pollBgServiceOnUi(float dtSec) {
     if (bgPollTimer_ < 0.05f) return; // 20Hz lightweight IPC poll for snappy beat/drum sync
     bgPollTimer_ = 0.0f;
 
+    if (pendingBgVaultReload_.exchange(false, std::memory_order_acq_rel)) {
+        bgClient_.reloadVault();
+    }
+
     BgStatus st{};
     if (!bgClient_.getStatus(st)) {
         bgConnected_ = bgClient_.isConnected();
         return;
     }
+    const bool bgStatusMsgChanged =
+        (std::strncmp(bgStatus_.statusMessage, st.statusMessage, sizeof(st.statusMessage)) != 0);
     bgStatus_ = st;
     if (st.version >= 5 && static_cast<BgPlayState>(st.playState) == BgPlayState::Playing) {
         bgKickEnv_     = std::max(bgKickEnv_, std::clamp(st.kickEnergy, 0.0f, 1.0f));
@@ -779,6 +803,9 @@ void FoliaAppController::pollBgServiceOnUi(float dtSec) {
         currentStream_.actualQuality = static_cast<AudioQuality>(std::clamp<int>(st.audioQuality, 0, 4));
         currentStream_.bitrateKbps = st.bitrateKbps;
         currentStream_.isTrial = (st.isTrial != 0);
+        if (bgStatusMsgChanged && st.statusMessage[0]) {
+            statusBanner_ = st.statusMessage;
+        }
     }
 }
 
@@ -1632,16 +1659,23 @@ void FoliaAppController::startPlaybackWorker(
     }
 
     {
+        const AccountProfile srcAcc = source->getAccount();
         std::lock_guard<std::mutex> lock(stateMutex_);
         currentStream_ = stream;
         currentLyrics_ = LyricDocument{};
         currentLyrics_.sourceLabel = "歌词匹配中...";
-        statusBanner_ = std::string(sourceDisplayName(track.source)) + " · " +
-            (stream.isTrial ? "试听片段" : audioQualityLabel(stream.actualQuality));
+        if (stream.isTrial) {
+            statusBanner_ = srcAcc.authExpired
+                ? (std::string(sourceDisplayName(track.source)) + " · 登录已过期，当前仅试听（请重新扫码）")
+                : (std::string(sourceDisplayName(track.source)) + " · 试听片段（需 VIP 会员）");
+        } else {
+            statusBanner_ = std::string(sourceDisplayName(track.source)) + " · " +
+                audioQualityLabel(stream.actualQuality);
+        }
     }
 
     StreamCacheOptions cacheOpt;
-    if (track.source != SourceId::Local && !cacheKey.empty() && startPosSec <= 0.25 &&
+    if (track.source != SourceId::Local && !cacheKey.empty() &&
         !stream.isTrial && localCache_.limitMb() > 0) {
         cacheOpt.cache = &localCache_;
         cacheOpt.cacheKey = cacheKey;
@@ -2166,6 +2200,7 @@ void FoliaAppController::logoutNavidrome() {
 }
 
 void FoliaAppController::saveVault() {
+    std::lock_guard<std::mutex> vlock(vaultMutex_);
     nlohmann::json j;
     j["netease_cookie"] = neteaseSource_->getAuthCookie();
     j["qq_cookie"] = qqSource_->getAuthCookie();
@@ -2188,7 +2223,7 @@ void FoliaAppController::saveVault() {
     j["cache_limit_mb"] = cacheLimitMb_;
     CredentialVault::saveEncryptedFile(kVaultPath, j.dump(), kVaultLocalKey);
     if (bgConnected_) {
-        bgClient_.reloadVault();
+        pendingBgVaultReload_.store(true, std::memory_order_release);
     }
 }
 

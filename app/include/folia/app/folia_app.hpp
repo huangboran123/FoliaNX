@@ -260,6 +260,7 @@ private:
     AudioEngine audio_;
     AudioCacheManager localCache_;
     std::atomic<bool> localCacheInited_{false};
+    std::atomic<bool> pendingBgVaultReload_{false};
     BgIpcClient bgClient_;
     bool bgConnected_ = false;
     BgStatus bgStatus_{};
@@ -268,6 +269,7 @@ private:
     std::string lastSyncedBgTrackId_;
     float bgPollTimer_ = 0.0f;
     float bgSeekHoldTimer_ = 0.0f;
+    float sessionKeepAliveTimer_ = 0.0f;
     // 60fps interpolated drum/beat & phase-locked BPM envelopes fed by folia-sys IPC v5 telemetry
     float bgKickEnv_ = 0.0f;
     float bgSnareEnv_ = 0.0f;
@@ -326,6 +328,7 @@ private:
 
     // Synchronized data shared with background workers
     mutable std::mutex stateMutex_;
+    mutable std::mutex vaultMutex_;
     std::vector<Track> queue_;
     int queueIndex_ = -1;
     LyricDocument currentLyrics_;

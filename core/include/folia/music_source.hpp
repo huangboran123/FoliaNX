@@ -3,6 +3,7 @@
 #include "folia/amll_lyrics.hpp"
 #include "folia/types.hpp"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -53,6 +54,8 @@ public:
     virtual QrLoginSession pollQrLogin(const std::string& /*key*/) { return {}; }
     virtual void setAuthCookie(const std::string& /*cookie*/) {}
     virtual std::string getAuthCookie() const { return {}; }
+    virtual bool ensureSessionFresh(bool /*force*/ = false) { return false; }
+    virtual void setOnCredentialUpdated(std::function<void()> /*cb*/) {}
     virtual void logout() {}
 };
 

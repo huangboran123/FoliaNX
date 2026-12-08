@@ -667,7 +667,7 @@ const char* loopModeLabel(std::uint8_t mode) {
 }
 
 std::uint32_t stepCacheLimitMb(std::uint32_t currentMb, int dir) {
-    static constexpr std::uint32_t kTiers[] = {0, 256, 512, 1024, 2048, 4096};
+    static constexpr std::uint32_t kTiers[] = {0, 256, 512, 1024, 2048, 4096, 8192, 0xFFFFu};
     constexpr int kCount = static_cast<int>(sizeof(kTiers) / sizeof(kTiers[0]));
     int idx = 2; // Default 512 MB
     for (int i = 0; i < kCount; ++i) {
@@ -683,7 +683,9 @@ std::uint32_t stepCacheLimitMb(std::uint32_t currentMb, int dir) {
 std::string formatCacheLimitSummary(std::uint32_t limitMb, std::uint32_t usedMb) {
     if (limitMb == 0) return "已关闭";
     char buf[48];
-    if (limitMb >= 1024 && (limitMb % 1024) == 0) {
+    if (limitMb >= 0xFFFFu) {
+        std::snprintf(buf, sizeof(buf), "无限制 (已用 %uM)", usedMb);
+    } else if (limitMb >= 1024 && (limitMb % 1024) == 0) {
         std::snprintf(buf, sizeof(buf), "%uGB (已用 %uM)", limitMb / 1024, usedMb);
     } else {
         std::snprintf(buf, sizeof(buf), "%uMB (已用 %uM)", limitMb, usedMb);
@@ -800,14 +802,14 @@ public:
                 stateLabel = "连接中...";
                 metaCol = Color{0xF, 0xC, 0x5, 0xF};
             } else if (nst == folia::BgNetState::Buffering ||
-                       (nst == folia::BgNetState::Streaming && st.netSpeedKBps > 0 && st.bufferPercent < 95)) {
+                       (nst == folia::BgNetState::Streaming && (st.netSpeedKBps > 0 || st.bufferPercent < 100))) {
                 char bb[48];
                 if (st.netSpeedKBps > 0) {
-                    std::snprintf(bb, sizeof(bb), "缓冲 %u%% · %uKB/s", st.bufferPercent, st.netSpeedKBps);
+                    std::snprintf(bb, sizeof(bb), "缓存 %u%% · %uKB/s", st.bufferPercent, st.netSpeedKBps);
                 } else if (st.bufferPercent > 0) {
-                    std::snprintf(bb, sizeof(bb), "缓冲 %u%%", st.bufferPercent);
+                    std::snprintf(bb, sizeof(bb), "缓存 %u%%", st.bufferPercent);
                 } else {
-                    std::snprintf(bb, sizeof(bb), "缓冲中...");
+                    std::snprintf(bb, sizeof(bb), "缓存中...");
                 }
                 stateLabel = bb;
                 metaCol = Color{0xF, 0xD, 0x6, 0xF};

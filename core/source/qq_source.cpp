@@ -232,8 +232,12 @@ std::string extractQueryParam(const std::string& url, const std::string& key) {
 }
 
 bool isCredentialSafetyCode(int code) {
-    return code == 1000 || code == 104400 || code == 104401;
+    return code == 1000 || code == 2000 || code == 104400 || code == 104401 || code == 100001 || code == -1000;
 }
+
+constexpr std::int64_t kQqDefaultKeyTtlSec = 3 * 24 * 3600;       // ~3 days default musickey lifetime
+constexpr std::int64_t kQqRefreshLeadSec = 6 * 3600;              // Match upstream qqSessionRefresh.ts: refresh 6h before expiry
+constexpr std::int64_t kQqExpiredRefreshGraceSec = 30 * 24 * 3600; // Match upstream qqAuthSessionRepository.cjs: 30-day refresh grace
 
 #if defined(FOLIANX_HAS_MBEDTLS)
 std::string formatIsoDateTime(std::int64_t epochSec) {
@@ -604,25 +608,42 @@ std::string QqDirectSource::buildCookieHeaderLocked() const {
     return out;
 }
 
+void QqDirectSource::setOnCredentialUpdated(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    onCredentialUpdated_ = std::move(cb);
+}
+
+void QqDirectSource::notifyCredentialUpdated() {
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cb = onCredentialUpdated_;
+    }
+    if (cb) cb();
+}
+
 void QqDirectSource::syncAccountProfileLocked() {
     account_.source = SourceId::QQ;
-    account_.loggedIn = cred_.valid();
+    account_.authExpired = authExpired_ && cred_.valid();
+    account_.loggedIn = cred_.valid() && !authExpired_;
     account_.userId = cred_.strMusicId;
     if (!cred_.nickname.empty()) {
         account_.nickname = cred_.nickname;
-    } else if (account_.loggedIn) {
+    } else if (cred_.valid()) {
         account_.nickname = "QQ用户 " + cred_.strMusicId;
     } else {
         account_.nickname.clear();
     }
     if (!cred_.avatarUrl.empty()) {
         account_.avatarUrl = cred_.avatarUrl;
-    } else if (account_.loggedIn && cred_.loginType == 2 && isPlausibleQqNumber(cred_.strMusicId)) {
+    } else if (cred_.valid() && cred_.loginType == 2 && isPlausibleQqNumber(cred_.strMusicId)) {
         account_.avatarUrl = "https://q1.qlogo.cn/g?b=qq&nk=" + cred_.strMusicId + "&s=140";
     } else {
         account_.avatarUrl.clear();
     }
-    if (account_.loggedIn) {
+    if (account_.authExpired) {
+        account_.statusText = "登录已过期 · 请重新扫码";
+    } else if (account_.loggedIn) {
         account_.statusText = (cred_.loginType == 1) ? "已登录 (微信)" : "已登录 (QQ)";
         if (cred_.encryptUin.empty()) {
             account_.statusText += " · 缺少 encryptUin";
@@ -1485,6 +1506,9 @@ StreamInfo QqDirectSource::resolveStream(const Track& track, AudioQuality prefer
         return info;
     }
 
+    // Proactively keep musickey fresh within 6 hours of expiry before calling UrlGetVkey
+    ensureSessionFresh(false);
+
     QqCredential cred;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1543,69 +1567,94 @@ StreamInfo QqDirectSource::resolveStream(const Track& track, AudioQuality prefer
         return true;
     };
 
-    for (const auto& spec : candidates) {
-        // Exact qq-music-api playbackFiles.js rule: TWO-SEGMENT filename (prefix + songmid + mediaMid + ext)
-        const std::string filename = std::string(spec.prefix) + track.extraMid + mediaSeg + spec.ext;
+    auto tryFullCandidates = [&](const QqCredential& activeCred) -> bool {
+        const bool isSigned = activeCred.valid();
+        for (const auto& spec : candidates) {
+            // Exact qq-music-api playbackFiles.js rule: TWO-SEGMENT filename (prefix + songmid + mediaMid + ext)
+            const std::string filename = std::string(spec.prefix) + track.extraMid + mediaSeg + spec.ext;
 
-        if (loggedIn) {
-            // 1. Primary: Android UrlGetVkey
-            json param = {
-                {"filename", json::array({filename})},
-                {"guid", guid},
-                {"songmid", json::array({track.extraMid})},
-                {"songtype", json::array({0})},
-                {"uin", cred.strMusicId},
-                {"ctx", 0},
-            };
-            auto res = callAndroidMusicu("music.vkey.GetVkey", "UrlGetVkey", param.dump(), true);
-            if (res.ok && extractStreamFromData(res.dataJson, spec, false)) {
-                return info;
-            }
+            if (isSigned) {
+                // 1. Primary: Android UrlGetVkey
+                json param = {
+                    {"filename", json::array({filename})},
+                    {"guid", guid},
+                    {"songmid", json::array({track.extraMid})},
+                    {"songtype", json::array({0})},
+                    {"uin", activeCred.strMusicId},
+                    {"ctx", 0},
+                };
+                auto res = callAndroidMusicu("music.vkey.GetVkey", "UrlGetVkey", param.dump(), true);
+                if (res.ok && extractStreamFromData(res.dataJson, spec, false)) {
+                    return true;
+                }
 
-            // 2. Fallback: Official WebPlayer identity (unlocks tracks blocked on Android identity!)
-            json webParam = {
-                {"filename", json::array({filename})},
-                {"guid", guid},
-                {"songmid", json::array({track.extraMid})},
-                {"songtype", json::array({0})},
-                {"uin", cred.strMusicId},
-                {"loginflag", 1},
-                {"platform", "20"},
-            };
-            auto webRes = callWebPlayerMusicu("music.vkey.GetVkey", "UrlGetVkey", webParam.dump());
-            if (webRes.ok && extractStreamFromData(webRes.dataJson, spec, false)) {
-                return info;
-            }
-        } else {
-            json payload = {
-                {"comm", {{"ct", 24}, {"cv", 0}, {"uin", "0"}}},
-                {"req_0", {
-                    {"module", "vkey.GetVkeyServer"},
-                    {"method", "CgiGetVkey"},
-                    {"param", {
-                        {"guid", guid},
-                        {"filename", json::array({filename})},
-                        {"songmid", json::array({track.extraMid})},
-                        {"songtype", json::array({0})},
-                        {"uin", "0"},
-                        {"loginflag", 1},
-                        {"platform", "20"},
+                // 2. Fallback: Official WebPlayer identity (unlocks tracks blocked on Android identity!)
+                json webParam = {
+                    {"filename", json::array({filename})},
+                    {"guid", guid},
+                    {"songmid", json::array({track.extraMid})},
+                    {"songtype", json::array({0})},
+                    {"uin", activeCred.strMusicId},
+                    {"loginflag", 1},
+                    {"platform", "20"},
+                };
+                auto webRes = callWebPlayerMusicu("music.vkey.GetVkey", "UrlGetVkey", webParam.dump());
+                if (webRes.ok && extractStreamFromData(webRes.dataJson, spec, false)) {
+                    return true;
+                }
+            } else {
+                json payload = {
+                    {"comm", {{"ct", 24}, {"cv", 0}, {"uin", "0"}}},
+                    {"req_0", {
+                        {"module", "vkey.GetVkeyServer"},
+                        {"method", "CgiGetVkey"},
+                        {"param", {
+                            {"guid", guid},
+                            {"filename", json::array({filename})},
+                            {"songmid", json::array({track.extraMid})},
+                            {"songtype", json::array({0})},
+                            {"uin", "0"},
+                            {"loginflag", 1},
+                            {"platform", "20"},
+                        }},
                     }},
-                }},
-            };
-            auto resp = postRawMusicu(payload.dump(), kWebPlayerUserAgent, false);
-            if (resp.ok()) {
-                auto root = json::parse(resp.body, nullptr, false);
-                const json* req0 = jsonObj(root, "req_0");
-                const json* data = req0 ? jsonObj(*req0, "data") : nullptr;
-                if (data && extractStreamFromData(data->dump(), spec, false)) {
-                    return info;
+                };
+                auto resp = postRawMusicu(payload.dump(), kWebPlayerUserAgent, false);
+                if (resp.ok()) {
+                    auto root = json::parse(resp.body, nullptr, false);
+                    const json* req0 = jsonObj(root, "req_0");
+                    const json* data = req0 ? jsonObj(*req0, "data") : nullptr;
+                    if (data && extractStreamFromData(data->dump(), spec, false)) {
+                        return true;
+                    }
                 }
             }
         }
+        return false;
+    };
+
+    if (tryFullCandidates(cred)) {
+        return info;
     }
 
-    // 3. Final fallback for logged-in accounts on VIP-only tracks: 60s preview RS02{mediaMid}.mp3
+    // All full qualities returned empty purl while signed in: BEFORE dropping to the 60-second RS02 trial clip,
+    // force a silent musickey rotation and retry full playback once (also updates `authExpired_` if expired!).
+    if (loggedIn) {
+        if (ensureSessionFresh(true)) {
+            QqCredential refreshed;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                refreshed = cred_;
+            }
+            if (tryFullCandidates(refreshed)) {
+                return info;
+            }
+        } else {
+            refreshAccount();
+        }
+    }
+
+    // 3. Final fallback for signed-in accounts on VIP-only tracks: 60s preview RS02{mediaMid}.mp3
     if (loggedIn && !track.mediaMid.empty()) {
         const QualitySpec previewSpec{"RS02", ".mp3", "mp3", AudioQuality::Standard, 128};
         const std::string previewFile = "RS02" + track.mediaMid + ".mp3";
@@ -1623,9 +1672,12 @@ StreamInfo QqDirectSource::resolveStream(const Track& track, AudioQuality prefer
         }
     }
 
-    info.error = loggedIn
-        ? "QQ 音乐未能获取音频流（可能需要绿钻会员或版权受限）"
-        : "QQ 音乐需登录后播放（请在右下角或设置页扫码登录）";
+    const AccountProfile acc = getAccount();
+    info.error = acc.authExpired
+        ? "QQ 音乐登录已过期，请在设置页重新扫码登录"
+        : (loggedIn
+            ? "QQ 音乐未能获取音频流（可能需要绿钻会员或版权受限）"
+            : "QQ 音乐需登录后播放（请在右下角或设置页扫码登录）");
     return info;
 }
 
@@ -1674,6 +1726,74 @@ AccountProfile QqDirectSource::getAccount() const {
     return account_;
 }
 
+bool QqDirectSource::ensureSessionFresh(bool force) {
+    if (!http_) return false;
+    QqCredential cred;
+    const std::int64_t now = nowSeconds();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cred = cred_;
+        if (!cred.valid()) return false;
+        if (!force) {
+            if (lastRefreshCheckSec_ > 0 && (now - lastRefreshCheckSec_) < 30 * 60) {
+                return false;
+            }
+            const std::int64_t ttl = (cred.keyExpiresIn > 0) ? cred.keyExpiresIn : kQqDefaultKeyTtlSec;
+            if (cred.musickeyCreateTime > 0) {
+                const std::int64_t expiresAt = cred.musickeyCreateTime + ttl;
+                if (now < expiresAt - kQqRefreshLeadSec) {
+                    lastRefreshCheckSec_ = now;
+                    return false; // Still > 6 hours away from expiry
+                }
+                if (now > expiresAt + kQqExpiredRefreshGraceSec) {
+                    authExpired_ = true;
+                    syncAccountProfileLocked();
+                    return false;
+                }
+            }
+            lastRefreshCheckSec_ = now;
+        } else {
+            lastRefreshCheckSec_ = now;
+        }
+    }
+
+    if (!cred.canSilentRefresh()) {
+        return false;
+    }
+
+    const std::string oldKey = cred.musickey;
+    json refParam = {
+        {"openid", cred.openid},
+        {"refresh_token", cred.refreshToken},
+        {"str_musicid", cred.strMusicId},
+        {"musickey", cred.musickey},
+        {"unionid", cred.unionid},
+        {"refresh_key", cred.refreshKey},
+        {"loginMode", 2},
+    };
+    const long long numMusicId = std::strtoll(
+        (cred.rawMusicId.empty() ? cred.strMusicId : cred.rawMusicId).c_str(), nullptr, 10);
+    if (numMusicId > 0) {
+        refParam["musicid"] = numMusicId;
+    }
+
+    auto refRes = callAndroidMusicu("music.login.LoginServer", "Login", refParam.dump(), true, cred.loginType);
+    if (refRes.ok && parseCredentialResponse(refRes.dataJson, cred.loginType, cred.nickname)) {
+        std::string newKey;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            authExpired_ = false;
+            newKey = cred_.musickey;
+            syncAccountProfileLocked();
+        }
+        if (newKey != oldKey) {
+            notifyCredentialUpdated();
+        }
+        return true;
+    }
+    return false;
+}
+
 bool QqDirectSource::refreshAccount() {
     QqCredential cred;
     {
@@ -1682,27 +1802,15 @@ bool QqDirectSource::refreshAccount() {
     }
     if (!http_ || !cred.valid()) {
         std::lock_guard<std::mutex> lock(mutex_);
+        authExpired_ = false;
         syncAccountProfileLocked();
         return false;
     }
 
     auto res = callAndroidMusicu("music.UserInfo.userInfoServer", "GetLoginUserInfo", "{}", true);
-    if (!res.ok && isCredentialSafetyCode(res.upstreamCode) &&
-        (!cred.refreshToken.empty() || !cred.refreshKey.empty())) {
-        // Attempt one silent credential refresh (matches authenticatedReads.js validateWechatCredential)
-        json refParam = {
-            {"openid", cred.openid},
-            {"refresh_token", cred.refreshToken},
-            {"str_musicid", cred.strMusicId},
-            {"musickey", cred.musickey},
-            {"unionid", cred.unionid},
-            {"refresh_key", cred.refreshKey},
-            {"loginMode", 2},
-        };
-        auto refRes = callAndroidMusicu("music.login.LoginServer", "Login", refParam.dump(), true, cred.loginType);
-        if (refRes.ok && parseCredentialResponse(refRes.dataJson, cred.loginType, cred.nickname)) {
-            res = callAndroidMusicu("music.UserInfo.userInfoServer", "GetLoginUserInfo", "{}", true);
-        }
+    const bool authErr = !res.ok && (isCredentialSafetyCode(res.globalCode) || isCredentialSafetyCode(res.upstreamCode));
+    if (authErr && ensureSessionFresh(true)) {
+        res = callAndroidMusicu("music.UserInfo.userInfoServer", "GetLoginUserInfo", "{}", true);
     }
 
     if (res.ok) {
@@ -1715,16 +1823,26 @@ bool QqDirectSource::refreshAccount() {
         std::string logo = info ? extractAvatarUrl(*info) : std::string();
         if (logo.empty()) logo = extractAvatarUrl(data);
 
+        // Opportunistically rotate musickey if within 6h of expiry even while GetLoginUserInfo still succeeds
+        ensureSessionFresh(false);
+
         std::lock_guard<std::mutex> lock(mutex_);
+        authExpired_ = false;
         if (!nick.empty()) cred_.nickname = nick;
         if (!logo.empty()) cred_.avatarUrl = logo;
         syncAccountProfileLocked();
         return true;
     }
 
+    // Explicit auth failure (code 1000/2000/104400/104401) -> mark session expired instead of faking "已登录"!
+    // Keep offline/transient network timeout non-destructive so boot without Wi-Fi doesn't wipe login display.
+    const bool stillAuthErr = isCredentialSafetyCode(res.globalCode) || isCredentialSafetyCode(res.upstreamCode);
     std::lock_guard<std::mutex> lock(mutex_);
+    if (stillAuthErr) {
+        authExpired_ = true;
+    }
     syncAccountProfileLocked();
-    return cred_.valid();
+    return !authExpired_ && cred_.valid();
 }
 
 bool QqDirectSource::parseCredentialResponse(const std::string& dataJson, int defaultLoginType, const std::string& fallbackNickname) {
@@ -1739,10 +1857,28 @@ bool QqDirectSource::parseCredentialResponse(const std::string& dataJson, int de
     if (musickey.empty()) musickey = jsonStr(data, "qqmusic_key");
     if (canonical.empty() || canonical == "0" || musickey.empty()) return false;
 
+    const std::int64_t now = nowSeconds();
+    std::int64_t createSec = static_cast<std::int64_t>(jsonDouble(data, "musickeyCreateTime", 0.0));
+    if (createSec > 4000000000LL) createSec /= 1000LL; // Normalize ms -> sec
+    if (createSec <= 0) createSec = now;
+
+    std::int64_t expIn = static_cast<std::int64_t>(jsonDouble(data, "keyExpiresIn", 0.0));
+    if (expIn <= 0) {
+        std::int64_t expiredAt = static_cast<std::int64_t>(jsonDouble(data, "expired_at", 0.0));
+        if (expiredAt > 4000000000LL) expiredAt /= 1000LL;
+        if (expiredAt > now + 60) {
+            expIn = expiredAt - createSec;
+        }
+    }
+    if (expIn <= 0) expIn = kQqDefaultKeyTtlSec;
+
     std::lock_guard<std::mutex> lock(mutex_);
     cred_.strMusicId = canonical;
     cred_.rawMusicId = rawId.empty() ? canonical : rawId;
     cred_.musickey = musickey;
+    cred_.musickeyCreateTime = createSec;
+    cred_.keyExpiresIn = expIn;
+    authExpired_ = false;
     std::string encUin = jsonStr(data, "encryptUin");
     if (encUin.empty()) encUin = jsonStr(data, "euin");
     if (!encUin.empty()) cred_.encryptUin = encUin;
@@ -1788,9 +1924,13 @@ void QqDirectSource::setAuthCookie(const std::string& cookie) {
                 cred_.unionid = jsonStr(j, "unionid");
                 cred_.refreshKey = jsonStr(j, "refresh_key");
                 cred_.refreshToken = jsonStr(j, "refresh_token");
+                cred_.musickeyCreateTime = static_cast<std::int64_t>(jsonDouble(j, "musickeyCreateTime", 0.0));
+                cred_.keyExpiresIn = static_cast<std::int64_t>(jsonDouble(j, "keyExpiresIn", 0.0));
                 cred_.loginType = jsonInt(j, "loginType", 2);
                 cred_.nickname = jsonStr(j, "nickname");
                 cred_.avatarUrl = jsonStr(j, "avatarUrl");
+                authExpired_ = false;
+                lastRefreshCheckSec_ = 0;
                 syncAccountProfileLocked();
             }
             refreshAccount();
@@ -1847,6 +1987,8 @@ std::string QqDirectSource::getAuthCookie() const {
         {"unionid", cred_.unionid},
         {"refresh_key", cred_.refreshKey},
         {"refresh_token", cred_.refreshToken},
+        {"musickeyCreateTime", cred_.musickeyCreateTime},
+        {"keyExpiresIn", cred_.keyExpiresIn},
         {"loginType", cred_.loginType},
         {"nickname", cred_.nickname},
         {"avatarUrl", cred_.avatarUrl},
@@ -1867,6 +2009,8 @@ std::string QqDirectSource::getAuthCookie() const {
 void QqDirectSource::logout() {
     std::lock_guard<std::mutex> lock(mutex_);
     cred_ = QqCredential{};
+    authExpired_ = false;
+    lastRefreshCheckSec_ = 0;
     wxLastErrcode_ = 0;
     account_ = AccountProfile{};
     account_.source = SourceId::QQ;

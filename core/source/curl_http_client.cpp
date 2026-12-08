@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <sstream>
 #include <vector>
@@ -70,15 +71,59 @@ std::string mergeCookies(const std::string& existing, const std::vector<std::str
 namespace {
 
 struct WriteContext {
+    HttpResponse* resp = nullptr;
     std::string* body = nullptr;
+    std::function<bool(int, std::int64_t, std::int64_t)>* onHeaders = nullptr;
     std::function<bool(const std::uint8_t*, std::size_t)>* onChunk = nullptr;
+    std::function<bool()>* isAborted = nullptr;
+    bool headersNotified = false;
+    bool abortedByCallback = false;
 };
+
+int xferProgressCallback(void* clientp, curl_off_t /*dltotal*/, curl_off_t /*dlnow*/, curl_off_t /*ultotal*/, curl_off_t /*ulnow*/) {
+    auto* ctx = static_cast<WriteContext*>(clientp);
+    if (ctx && ctx->isAborted && *ctx->isAborted && (*ctx->isAborted)()) {
+        ctx->abortedByCallback = true;
+        return 1;
+    }
+    return 0;
+}
+
+void extractLengths(const HttpResponse& r, std::int64_t& contentLen, std::int64_t& totalRangeSz) {
+    contentLen = -1;
+    totalRangeSz = -1;
+    auto cl = r.headers.find("content-length");
+    if (cl != r.headers.end()) {
+        std::int64_t v = std::strtoll(cl->second.c_str(), nullptr, 10);
+        if (v >= 0) contentLen = v;
+    }
+    auto cr = r.headers.find("content-range");
+    if (cr != r.headers.end()) {
+        auto slash = cr->second.rfind('/');
+        if (slash != std::string::npos) {
+            std::int64_t tot = std::strtoll(cr->second.c_str() + slash + 1, nullptr, 10);
+            if (tot > 0) totalRangeSz = tot;
+        }
+    }
+}
 
 std::size_t writeBodyCallback(char* ptr, std::size_t size, std::size_t nmemb, void* userdata) {
     const std::size_t total = size * nmemb;
     auto* ctx = static_cast<WriteContext*>(userdata);
+    if (!ctx->headersNotified && ctx->resp) {
+        ctx->headersNotified = true;
+        if (ctx->onHeaders && *ctx->onHeaders) {
+            std::int64_t cl = -1, tr = -1;
+            extractLengths(*ctx->resp, cl, tr);
+            if (!(*ctx->onHeaders)(ctx->resp->statusCode, cl, tr)) {
+                ctx->abortedByCallback = true;
+                return 0;
+            }
+        }
+    }
     if (ctx->onChunk && *ctx->onChunk) {
         if (!(*ctx->onChunk)(reinterpret_cast<const std::uint8_t*>(ptr), total)) {
+            ctx->abortedByCallback = true;
             return 0;
         }
         return total;
@@ -95,6 +140,19 @@ std::size_t writeHeaderCallback(char* buffer, std::size_t size, std::size_t nite
     std::string line(buffer, total);
     while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
         line.pop_back();
+    }
+    if (line.rfind("HTTP/", 0) == 0) {
+        std::size_t sp = line.find(' ');
+        if (sp != std::string::npos) {
+            int code = std::atoi(line.c_str() + sp + 1);
+            if (code >= 100) {
+                resp->statusCode = code;
+                if (code >= 300 && code < 400) {
+                    resp->headers.clear();
+                }
+            }
+        }
+        return total;
     }
     std::size_t colon = line.find(':');
     if (colon != std::string::npos) {
@@ -129,13 +187,21 @@ public:
     }
 
     HttpResponse send(const HttpRequest& request) override {
-        return perform(request, nullptr);
+        return perform(request, nullptr, nullptr, nullptr);
     }
 
     HttpResponse streamGet(
         const HttpRequest& request,
         std::function<bool(const std::uint8_t* data, std::size_t size)> onChunk) override {
-        return perform(request, &onChunk);
+        return perform(request, nullptr, &onChunk, nullptr);
+    }
+
+    HttpResponse streamGetWithMeta(
+        const HttpRequest& request,
+        std::function<bool(int statusCode, std::int64_t contentLength, std::int64_t totalRangeSize)> onHeaders,
+        std::function<bool(const std::uint8_t* data, std::size_t size)> onChunk,
+        std::function<bool()> isAborted) override {
+        return perform(request, &onHeaders, &onChunk, &isAborted);
     }
 
 private:
@@ -165,7 +231,9 @@ private:
 
     HttpResponse perform(
         const HttpRequest& request,
-        std::function<bool(const std::uint8_t*, std::size_t)>* onChunk) {
+        std::function<bool(int, std::int64_t, std::int64_t)>* onHeaders,
+        std::function<bool(const std::uint8_t*, std::size_t)>* onChunk,
+        std::function<bool()>* isAborted) {
         HttpResponse resp;
         CURL* curl = acquireHandle();
         if (!curl) {
@@ -196,8 +264,11 @@ private:
         }
 
         WriteContext wctx;
+        wctx.resp = &resp;
         wctx.body = &resp.body;
+        wctx.onHeaders = onHeaders;
         wctx.onChunk = onChunk;
+        wctx.isAborted = isAborted;
 
         curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList);
@@ -205,13 +276,29 @@ private:
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &wctx);
         curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, &writeHeaderCallback);
         curl_easy_setopt(curl, CURLOPT_HEADERDATA, &resp);
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(request.timeoutMs));
+        if (isAborted && *isAborted) {
+            curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, &xferProgressCallback);
+            curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &wctx);
+            curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        }
+        curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 131072L); // 128 KiB recv buffer for full Wi-Fi throughput
+        curl_easy_setopt(curl, CURLOPT_TCP_NODELAY, 1L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(std::min(request.timeoutMs, 8000)));
+        if (onChunk != nullptr) {
+            // Streaming full-song download: never kill an active high-speed transfer by total wall-clock timeout;
+            // only abort if download genuinely stalls (< 1 KB/s for 15 seconds).
+            const long stallSec = std::max<long>(10L, static_cast<long>((request.timeoutMs + 999) / 1000));
+            curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 0L);
+            curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+            curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, stallSec);
+        } else {
+            curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(request.timeoutMs));
+        }
         curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, request.followRedirects ? 1L : 0L);
         curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 8L);
-        // Never send Accept-Encoding: gzip on Range audio requests (can strip Content-Range on CDNs/proxies)
-        if (!hasRange) {
+        // Never send Accept-Encoding: gzip on Range or streaming audio requests (preserves Content-Length/Content-Range)
+        if (!hasRange && onChunk == nullptr) {
             curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
         }
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -239,9 +326,16 @@ private:
         CURLcode code = curl_easy_perform(curl);
         long httpCode = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-        resp.statusCode = static_cast<int>(httpCode);
+        if (httpCode > 0) {
+            resp.statusCode = static_cast<int>(httpCode);
+        }
+        if (!wctx.headersNotified && wctx.onHeaders && *wctx.onHeaders && resp.statusCode > 0) {
+            std::int64_t cl = -1, tr = -1;
+            extractLengths(resp, cl, tr);
+            (*wctx.onHeaders)(resp.statusCode, cl, tr);
+        }
 
-        if (code != CURLE_OK) {
+        if (code != CURLE_OK && !((code == CURLE_WRITE_ERROR || code == CURLE_ABORTED_BY_CALLBACK) && wctx.abortedByCallback)) {
             resp.error = curl_easy_strerror(code);
         }
 

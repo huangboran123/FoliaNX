@@ -81,6 +81,7 @@ private:
     void postWork(std::function<void()> task, bool clearPending = false);
 
     void loadVaultLockedOrAsync();
+    void saveRefreshedCookiesToVault();
     void loadBgState();
     void saveBgState();
     void resolveAndStartTrack(
@@ -127,6 +128,7 @@ private:
     std::atomic<std::uint32_t> desiredCacheLimitMb_{512};
     std::atomic<bool> gameVolWake_{true};
     std::atomic<bool> stateSaveDirty_{false};
+    std::atomic<bool> vaultCookieSaveDirty_{false};
 
     std::atomic<std::uint64_t> playGen_{0};
     std::atomic<bool> stopping_{false};

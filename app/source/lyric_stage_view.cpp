@@ -1887,16 +1887,29 @@ void LyricStageRenderer::draw(
         const std::uint8_t bufPct = app.playbackBufferPercent();
         const std::uint16_t spd = app.playbackNetSpeedKBps();
         const std::uint8_t retry = app.playbackRetryCount();
+        const auto curStreamSnap = app.currentStreamSnapshot();
+        const bool isTrialAuthExpired = curStreamSnap.isTrial && track &&
+            ((track->source == SourceId::QQ && app.qqAccount().authExpired) ||
+             (track->source == SourceId::Netease && app.neteaseAccount().authExpired) ||
+             (app.statusBannerSnapshot().find("过期") != std::string::npos));
         const bool urgent = (ns == BgNetState::ResolvingUrl || ns == BgNetState::Connecting ||
                              ns == BgNetState::Buffering || ns == BgNetState::Reconnecting ||
-                             ns == BgNetState::RefreshingUrl || ns == BgNetState::NetError);
+                             ns == BgNetState::RefreshingUrl || ns == BgNetState::NetError ||
+                             isTrialAuthExpired);
         const float pillAlpha = urgent ? std::max(effChrome, 0.88f * chromeMix) : effChrome;
 
         if (track && pillAlpha > 0.04f) {
             const auto ui = makeUiTokens(pal);
             std::string netTxt;
             NVGcolor dotCol = ui.accent;
-            if (ns == BgNetState::CachedLocal) {
+            if (isTrialAuthExpired) {
+                netTxt = "授权已过期 · 仅试听（请重新扫码）";
+                dotCol = nvgRGB(239, 68, 68);
+            } else if (curStreamSnap.isTrial &&
+                       (ns == BgNetState::Streaming || ns == BgNetState::CachedLocal || ns == BgNetState::Idle)) {
+                netTxt = "VIP 试听片段";
+                dotCol = nvgRGB(245, 180, 66);
+            } else if (ns == BgNetState::CachedLocal) {
                 netTxt = "缓存直播";
                 dotCol = ui.isDaylight ? nvgRGB(22, 163, 74) : nvgRGB(74, 222, 128);
             } else if (ns == BgNetState::LocalFile) {
@@ -1928,9 +1941,10 @@ void LyricStageRenderer::draw(
                 netTxt = "网络异常 · 按 A 重试";
                 dotCol = nvgRGB(239, 68, 68);
             } else if (ns == BgNetState::Streaming) {
-                if (spd > 0 && bufPct < 98) {
+                if (spd > 0 || (app.cacheLimitMb() > 0 && bufPct < 100)) {
                     char b[64];
-                    std::snprintf(b, sizeof(b), "在线缓冲 %u%% · %u KB/s", bufPct, spd);
+                    if (spd > 0) std::snprintf(b, sizeof(b), "全速缓存 %u%% · %u KB/s", bufPct, spd);
+                    else std::snprintf(b, sizeof(b), "全速缓存 %u%%", bufPct);
                     netTxt = b;
                 } else {
                     netTxt = "在线流畅播放";

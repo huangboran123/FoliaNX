@@ -4,6 +4,7 @@
 #include "folia/music_source.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -33,12 +34,17 @@ struct QqCredential {
     std::string unionid;
     std::string refreshKey;
     std::string refreshToken;
-    int loginType = 2;        // 1 = WeChat, 2 = QQ
+    std::int64_t musickeyCreateTime = 0; // Unix seconds when musickey was issued/refreshed
+    std::int64_t keyExpiresIn = 0;       // Lifetime in seconds (~259200s = 3 days when omitted)
+    int loginType = 2;                   // 1 = WeChat, 2 = QQ
     std::string nickname;
     std::string avatarUrl;
 
     bool valid() const {
         return !strMusicId.empty() && strMusicId != "0" && !musickey.empty();
+    }
+    bool canSilentRefresh() const {
+        return valid() && (!refreshKey.empty() || !refreshToken.empty());
     }
 };
 
@@ -70,6 +76,8 @@ public:
     AccountProfile getAccount() const override;
     void setAuthCookie(const std::string& cookie) override;
     std::string getAuthCookie() const override;
+    bool ensureSessionFresh(bool force = false) override;
+    void setOnCredentialUpdated(std::function<void()> cb) override;
     void logout() override;
 
     bool refreshAccount();
@@ -117,12 +125,16 @@ private:
 
     std::string buildCookieHeaderLocked() const;
     void syncAccountProfileLocked();
+    void notifyCredentialUpdated();
 
     std::shared_ptr<IHttpClient> http_;
     mutable std::mutex mutex_;
     QqAndroidDevice device_;
     QqCredential cred_;
     AccountProfile account_;
+    bool authExpired_ = false;
+    std::int64_t lastRefreshCheckSec_ = 0;
+    std::function<void()> onCredentialUpdated_;
     int wxLastErrcode_ = 0;
 };
 

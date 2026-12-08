@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -158,12 +159,13 @@ bool SwitchNativeHttpClient::ensureNetworkReady() {
     std::lock_guard<std::mutex> lock(impl_->initMutex);
     if (impl_->networkInitialized) return true;
 
-    // Minimal sysmodule socket configuration (~400 KiB transfer memory instead of 6 MiB default)
+    // High-throughput sysmodule socket configuration (~946 KiB transfer memory, leaving >1.7 MiB free in 3.0 MiB heap;
+    // 256..384 KiB TCP RX window saturates Switch Wi-Fi bandwidth during full-song download caching!)
     static const SocketInitConfig kSysSocketConfig = {
         .tcp_tx_buf_size     = 0x8000,
-        .tcp_rx_buf_size     = 0x10000,
+        .tcp_rx_buf_size     = 0x40000,
         .tcp_tx_buf_max_size = 0x10000,
-        .tcp_rx_buf_max_size = 0x20000,
+        .tcp_rx_buf_max_size = 0x60000,
         .udp_tx_buf_size     = 0x2400,
         .udp_rx_buf_size     = 0x4000,
         .sb_efficiency       = 2,
@@ -308,6 +310,10 @@ HttpResponse SwitchNativeHttpClient::execute(
             }
             int keepAlive = 1;
             ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, sizeof(keepAlive));
+            int noDelay = 1;
+            ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
+            int rcvBuf = 0x60000;
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
             const int cRc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
             if (cRc == 0) {
@@ -566,8 +572,8 @@ HttpResponse SwitchNativeHttpClient::execute(
                     if (outEvt == 0) {
                         const auto pDur = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - pStart).count();
-                        if (pDur < 10) {
-                            svcSleepThread(15'000'000ULL);
+                        if (pDur < 2) {
+                            svcSleepThread(2'000'000ULL);
                         }
                     }
                 } else {
@@ -645,15 +651,15 @@ HttpResponse SwitchNativeHttpClient::execute(
             return resp;
         }
 
-        // 4. Read response headers
+        // 4. Read response headers & stream body with 64 KiB chunk buffer for full Wi-Fi throughput
         std::string raw;
         raw.reserve(4096);
-        std::vector<char> ioBufVec(16384);
+        std::vector<char> ioBufVec(65536);
         char* ioBuf = ioBufVec.data();
         const std::size_t ioBufCap = ioBufVec.size();
         std::size_t hdrEnd = std::string::npos;
         while (hdrEnd == std::string::npos && raw.size() < 65536) {
-            ssize_t n = readSome(ioBuf, ioBufCap);
+            ssize_t n = readSome(ioBuf, 16384);
             if (n <= 0) break;
             raw.append(ioBuf, static_cast<std::size_t>(n));
             hdrEnd = raw.find("\r\n\r\n");

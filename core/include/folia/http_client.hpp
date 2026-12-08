@@ -45,6 +45,24 @@ public:
         }
         return resp;
     }
+
+    // Stream download with immediate header inspection callback before body chunks flow.
+    virtual HttpResponse streamGetWithMeta(
+        const HttpRequest& request,
+        std::function<bool(int statusCode, std::int64_t contentLength, std::int64_t totalRangeSize)> onHeaders,
+        std::function<bool(const std::uint8_t* data, std::size_t size)> onChunk,
+        std::function<bool()> isAborted = {}) {
+        bool headerChecked = false;
+        auto resp = streamGet(request, [&](const std::uint8_t* data, std::size_t size) {
+            if (isAborted && isAborted()) return false;
+            if (!headerChecked) {
+                headerChecked = true;
+                if (onHeaders && !onHeaders(200, -1, -1)) return false;
+            }
+            return onChunk ? onChunk(data, size) : true;
+        });
+        return resp;
+    }
 };
 
 std::string urlEncode(const std::string& value);

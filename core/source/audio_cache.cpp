@@ -53,11 +53,12 @@ std::string AudioCacheManager::makeKey(SourceId src, const std::string& trackId,
 
 std::uint32_t AudioCacheManager::normalizeLimitMb(std::uint32_t mb) {
     if (mb == 0) return 0;
+    if (mb >= kUnlimitedLimitMb) return kUnlimitedLimitMb;
     for (std::uint32_t t : kLimitTiersMb) {
         if (t == mb) return t;
     }
     if (mb < 256) return 256;
-    if (mb > 4096) return 4096;
+    if (mb > 8192) return kUnlimitedLimitMb;
     return mb;
 }
 
@@ -76,6 +77,7 @@ std::uint32_t AudioCacheManager::nextLimitTierMb(std::uint32_t currentMb, int di
 
 std::string AudioCacheManager::formatLimitLabel(std::uint32_t limitMb) {
     if (limitMb == 0) return "关闭";
+    if (limitMb >= kUnlimitedLimitMb) return "无限制";
     if (limitMb >= 1024 && (limitMb % 1024) == 0) {
         return std::to_string(limitMb / 1024) + " GB";
     }
@@ -172,6 +174,13 @@ std::string AudioCacheManager::beginPartPath(const std::string& key) const {
     return audioDir_ + "/" + key + ".part";
 }
 
+std::string AudioCacheManager::committedPath(const std::string& key) const {
+    if (key.empty()) return {};
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!initialized_ || entries_.find(key) == entries_.end()) return {};
+    return datPathLocked(key);
+}
+
 bool AudioCacheManager::commitPartFile(const std::string& key, const std::string& partPath, std::uint64_t finalSize) {
     if (key.empty() || partPath.empty()) return false;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -180,10 +189,13 @@ bool AudioCacheManager::commitPartFile(const std::string& key, const std::string
         return false;
     }
 
-    const std::uint64_t limitBytes = static_cast<std::uint64_t>(limitMb_) * 1024ULL * 1024ULL;
+    const bool unlimited = (limitMb_ >= kUnlimitedLimitMb);
+    const std::uint64_t limitBytes = unlimited
+        ? UINT64_MAX
+        : (static_cast<std::uint64_t>(limitMb_) * 1024ULL * 1024ULL);
     std::error_code ec;
     const auto actualSz = std::filesystem::file_size(partPath, ec);
-    if (ec || actualSz < 2048 || (finalSize > 0 && actualSz != finalSize) || actualSz > limitBytes) {
+    if (ec || actualSz < 2048 || (finalSize > 0 && actualSz != finalSize) || (!unlimited && actualSz > limitBytes)) {
         std::remove(partPath.c_str());
         return false;
     }
@@ -351,6 +363,9 @@ void AudioCacheManager::reconcileDiskLocked() {
 }
 
 void AudioCacheManager::evictIfNeededLocked(const std::string& protectKey) {
+    if (limitMb_ >= kUnlimitedLimitMb) {
+        return;
+    }
     const std::uint64_t limitBytes = static_cast<std::uint64_t>(limitMb_) * 1024ULL * 1024ULL;
     if (limitBytes == 0) {
         // Caching disabled: clear non-active entries cleanly

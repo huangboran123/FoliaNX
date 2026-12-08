@@ -22,7 +22,8 @@ struct AudioCacheStats {
 class AudioCacheManager {
 public:
     static constexpr std::uint32_t kDefaultLimitMb = 512;
-    static constexpr std::uint32_t kLimitTiersMb[6] = {0, 256, 512, 1024, 2048, 4096};
+    static constexpr std::uint32_t kUnlimitedLimitMb = 0xFFFFu;
+    static constexpr std::uint32_t kLimitTiersMb[8] = {0, 256, 512, 1024, 2048, 4096, 8192, kUnlimitedLimitMb};
 
     AudioCacheManager() = default;
 
@@ -47,6 +48,9 @@ public:
 
     // Returns temporary `.part` path to record a full sequential stream download, or empty if caching is disabled.
     std::string beginPartPath(const std::string& key) const;
+
+    // Returns final `.dat` path for a committed cache entry (empty if not committed).
+    std::string committedPath(const std::string& key) const;
 
     // Atomically promotes a completely downloaded `.part` file into `.dat`, records metadata,
     // and runs LFU+LRU eviction if total size exceeds limitMb_.
