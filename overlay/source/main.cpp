@@ -122,7 +122,7 @@ inline float sdRoundedTriangle(
     const float d = std::min({d0, d1, d2});
     const float s0 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
     const float s1 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
-    const float s2 = (ax - cx) * (py - cy) - (ay - cy) * (px - cy);
+    const float s2 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
     const bool inside = (s0 >= 0.0f && s1 >= 0.0f && s2 >= 0.0f) ||
                         (s0 <= 0.0f && s1 <= 0.0f && s2 <= 0.0f);
     return (inside ? -d : d) - cornerRad;
@@ -356,9 +356,9 @@ void drawSliderKnobAA(
 
 // 2x2 RGSS Anti-aliased Play triangle (properly inset for corner rounding so tip never bloats)
 void drawPlayIconAA(Renderer* r, float cx, float cy, float size, const RgbF& col) {
-    // Optically shifted slightly right (+1.3px) for balanced visual centering inside the circular button
-    const float ox = cx + 1.3f;
-    const float cornerR = 1.25f;
+    // Optically shifted right (+1.6px) so the triangle's visual centroid sits dead-center inside the circle
+    const float ox = cx + 1.6f;
+    const float cornerR = 1.30f;
     const float ax = ox - size * 0.44f, ay = cy - size * 0.52f;
     const float bx = ox - size * 0.44f, by = cy + size * 0.52f;
     const float tx = ox + size * 0.54f, ty = cy;
@@ -391,15 +391,15 @@ void drawPauseIconAA(Renderer* r, float cx, float cy, float halfH, const RgbF& c
     });
 }
 
-// 2x2 RGSS Anti-aliased Previous Track icon (crisp 2.25px gap between bar & inset triangle, exact height parity)
+// 2x2 RGSS Anti-aliased Previous Track icon (crisp 2.15px gap between bar & inset triangle, exact height parity)
 void drawPrevIconAA(Renderer* r, float cx, float cy, const RgbF& col) {
-    const float barCx = cx - 6.80f;
+    const float barCx = cx - 6.60f;
     const float barHW = 1.25f, barHH = 6.20f;
     const float triR = 1.05f;
-    // Outer bar occupies [cx - 8.05, cx - 5.55]; outer triangle occupies [cx - 3.30, cx + 7.50] -> clean 2.25px gap!
-    const float ax = cx + 6.45f, ay = cy - 5.15f;
-    const float bx = cx + 6.45f, by = cy + 5.15f;
-    const float tx = cx - 2.25f, ty = cy;
+    // Outer bar occupies [cx - 7.85, cx - 5.35]; outer triangle occupies [cx - 3.20, cx + 7.60] -> centered & 2.15px gap!
+    const float ax = cx + 6.55f, ay = cy - 5.15f;
+    const float bx = cx + 6.55f, by = cy + 5.15f;
+    const float tx = cx - 2.15f, ty = cy;
 
     const s32 x0 = static_cast<s32>(std::floor(cx - 10.5f));
     const s32 x1 = static_cast<s32>(std::ceil(cx + 10.5f));
@@ -415,12 +415,12 @@ void drawPrevIconAA(Renderer* r, float cx, float cy, const RgbF& col) {
 
 // 2x2 RGSS Anti-aliased Next Track icon (exact horizontal mirror of Previous Track)
 void drawNextIconAA(Renderer* r, float cx, float cy, const RgbF& col) {
-    const float barCx = cx + 6.80f;
+    const float barCx = cx + 6.60f;
     const float barHW = 1.25f, barHH = 6.20f;
     const float triR = 1.05f;
-    const float ax = cx - 6.45f, ay = cy - 5.15f;
-    const float bx = cx - 6.45f, by = cy + 5.15f;
-    const float tx = cx + 2.25f, ty = cy;
+    const float ax = cx - 6.55f, ay = cy - 5.15f;
+    const float bx = cx - 6.55f, by = cy + 5.15f;
+    const float tx = cx + 2.15f, ty = cy;
 
     const s32 x0 = static_cast<s32>(std::floor(cx - 10.5f));
     const s32 x1 = static_cast<s32>(std::ceil(cx + 10.5f));
@@ -886,17 +886,17 @@ public:
                 21.5f, prevSel ? 2.2f : 1.0f, prevSel ? 3.5f : 0.0f,
                 prevSel ? btnTintF : btnBgF,
                 prevSel ? hiF : brightenRgb(btnBgF, 0.12f),
-                hiF, true);
+                hiF, false);
             drawPrevIconAA(r, prevCx, btnY, whiteF);
             r->drawString("上一首", false, static_cast<s32>(prevCx) - 22, static_cast<s32>(btnY) + 42, 14.0f, prevSel ? white : subText);
 
-            // Center Play/Pause button: single-pass smooth shaded circle + clean focus halo
+            // Center Play/Pause button: single-pass clean solid circle + smooth focus halo (zero 4-bit RGBA4444 banding)
             drawCircleButtonAA(
                 r, playCx, btnY,
                 27.5f, playSel ? 2.5f : 1.4f, playSel ? 4.5f : 1.5f,
                 accF,
                 playSel ? whiteF : brightF,
-                hiF, true);
+                hiF, false);
             if (pst == folia::BgPlayState::Playing) {
                 drawPauseIconAA(r, playCx, btnY, 9.5f, playIconF);
             } else {
@@ -910,7 +910,7 @@ public:
                 21.5f, nextSel ? 2.2f : 1.0f, nextSel ? 3.5f : 0.0f,
                 nextSel ? btnTintF : btnBgF,
                 nextSel ? hiF : brightenRgb(btnBgF, 0.12f),
-                hiF, true);
+                hiF, false);
             drawNextIconAA(r, nextCx, btnY, whiteF);
             r->drawString("下一首", false, static_cast<s32>(nextCx) - 22, static_cast<s32>(btnY) + 42, 14.0f, nextSel ? white : subText);
 
