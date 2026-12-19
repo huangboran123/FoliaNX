@@ -1319,7 +1319,8 @@ void FoliaAppController::playQueue(const std::vector<Track>& tracks, int startIn
     const Track& clicked = tracks[static_cast<std::size_t>(idx)];
     const auto cur = currentTrack();
     if (cur && isSameTrack(*cur, clicked)) {
-        const bool hasNetErr = (playbackNetState() == BgNetState::NetError);
+        const BgNetState nsNow = playbackNetState();
+        const bool hasNetErr = (nsNow == BgNetState::NetError || nsNow == BgNetState::StreamError);
         const bool isActivePlaying = isPlaybackPlaying();
         const bool isActiveLoading = bgConnected_
             ? (static_cast<BgPlayState>(bgStatus_.playState) == BgPlayState::Loading)
@@ -1467,14 +1468,15 @@ void FoliaAppController::togglePause() {
         bgConnected_ = bgClient_.isConnected();
     }
     const PlaybackState st = audio_.state();
+    const BgNetState ns = audio_.netState();
     if (st == PlaybackState::Error ||
-        (st == PlaybackState::Paused && audio_.netState() == BgNetState::NetError)) {
+        (st == PlaybackState::Paused && (ns == BgNetState::NetError || ns == BgNetState::StreamError))) {
         double p = audio_.currentTimeSec();
         if (p <= 0.5) {
             std::lock_guard<std::mutex> lock(stateMutex_);
             p = fgLastResumePosSec_;
         }
-        recoverForegroundTrackAt(p, false, true);
+        recoverForegroundTrackAt(p, audio_.errorKind() == BgErrorKind::UrlExpired, true);
         return;
     }
     audio_.togglePause();
@@ -1566,8 +1568,10 @@ void FoliaAppController::recoverForegroundTrackAt(double resumePosSec, bool urlE
         if (!manualTrigger) {
             if (fgRecoverAttempts_ >= 3) {
                 if (safePos > 0.5) fgLastResumePosSec_ = safePos;
-                statusBanner_ = "网络异常 · 点击播放重试";
+                statusBanner_ = urlExpired ? "直链已过期 · 点击播放重新获取"
+                                           : "网络异常 · 点击播放重试";
                 audio_.setNetState(BgNetState::NetError);
+                if (urlExpired) audio_.setErrorKind(BgErrorKind::UrlExpired);
                 return;
             }
             ++fgRecoverAttempts_;
@@ -1654,7 +1658,7 @@ void FoliaAppController::startPlaybackWorker(
             std::lock_guard<std::mutex> lock(stateMutex_);
             statusBanner_ = err;
         }
-        audio_.markError(err);
+        audio_.markErrorWithKind(err, bgClassifyErrorText(err));
         return;
     }
 

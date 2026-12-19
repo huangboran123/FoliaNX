@@ -14,6 +14,7 @@ add_library(folia_core STATIC
     core/source/lyric_parser.cpp
     core/source/amll_lyrics.cpp
     core/source/color_extractor.cpp
+    core/source/audio_probe.cpp
     core/source/dsp_engine.cpp
     core/source/music_source.cpp
     core/source/local_source.cpp

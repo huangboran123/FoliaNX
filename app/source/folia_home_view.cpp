@@ -2359,6 +2359,9 @@ void FoliaRootView::drawBottomDock(NVGcontext* vg, float width, float height, bo
         } else if (ns == BgNetState::NetError) {
             badgeTxt = "网络异常";
             dotCol = nvgRGB(239, 68, 68);
+        } else if (ns == BgNetState::StreamError) {
+            badgeTxt = "无法播放";
+            dotCol = nvgRGB(239, 68, 68);
         } else if (ns == BgNetState::Streaming && (spd > 0 || (app_.cacheLimitMb() > 0 && bufPct < 100))) {
             char b[48];
             if (spd > 0) std::snprintf(b, sizeof(b), "缓存 %u%% · %uKB/s", bufPct, spd);

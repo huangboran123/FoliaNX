@@ -14,7 +14,7 @@ namespace folia {
 
 constexpr const char* kBgServiceName = "folia:bg";
 constexpr std::uint64_t kBgTitleId = 0x42000000000F011AULL;
-constexpr std::uint32_t kBgIpcVersion = 5;
+constexpr std::uint32_t kBgIpcVersion = 6;
 
 // Compact 48x48 RGBA8888 album cover thumbnail transferred to FoliaNX.ovl on track change (9,216 bytes)
 constexpr std::uint32_t kBgCoverDim = 48;
@@ -59,7 +59,8 @@ enum class BgNetState : std::uint8_t {
     RefreshingUrl = 6,
     CachedLocal = 7,
     LocalFile = 8,
-    NetError = 9,
+    NetError = 9,   // Genuine network transport failure (timeout, connection reset, 5xx, 4xx non-auth)
+    StreamError = 10, // Non-network failure: codec unsupported, copyright/VIP restriction, auth expired, decode failure
 };
 
 inline const char* bgNetStateLabel(BgNetState st) {
@@ -73,9 +74,73 @@ inline const char* bgNetStateLabel(BgNetState st) {
         case BgNetState::CachedLocal:   return "缓存直播";
         case BgNetState::LocalFile:     return "本地直读";
         case BgNetState::NetError:      return "网络异常";
+        case BgNetState::StreamError:   return "音源/格式异常";
         case BgNetState::Idle:
         default:                        return "空闲";
     }
+}
+
+// Coarse classification of BgStatus.statusMessage so UI can label non-network errors precisely
+// without parsing Chinese prose. Values are stable across IPC v6.
+enum class BgErrorKind : std::uint8_t {
+    None = 0,
+    Network = 1,        // Timeout / connection failure / 5xx
+    UrlExpired = 2,     // CDN 401/403/410, direct link expired
+    UnsupportedCodec = 3, // Container/codec not supported by decoder
+    DecodeFailed = 4,   // Corrupt data / decoder init failure
+    AccessDenied = 5,   // VIP / copyright / region restricted
+    AuthExpired = 6,    // Login token expired
+    NotFound = 7,       // Empty/missing source or file
+    Unknown = 8,
+};
+
+inline const char* bgErrorKindLabel(BgErrorKind k) {
+    switch (k) {
+        case BgErrorKind::Network:          return "网络异常";
+        case BgErrorKind::UrlExpired:       return "直链已过期";
+        case BgErrorKind::UnsupportedCodec: return "音频格式不支持";
+        case BgErrorKind::DecodeFailed:     return "音频解码失败";
+        case BgErrorKind::AccessDenied:     return "需要会员或无版权";
+        case BgErrorKind::AuthExpired:      return "登录已过期";
+        case BgErrorKind::NotFound:         return "音频不可用";
+        case BgErrorKind::Unknown:
+        case BgErrorKind::None:
+        default:                            return "播放失败";
+    }
+}
+
+// True for causes where a blind "press A to retry" is pointless (same URL/format will fail again).
+inline bool bgErrorKindIsTerminal(BgErrorKind k) {
+    return k == BgErrorKind::UnsupportedCodec || k == BgErrorKind::AccessDenied ||
+           k == BgErrorKind::AuthExpired || k == BgErrorKind::NotFound;
+}
+
+// Heuristic classification of a human-readable source error message into a BgErrorKind.
+inline BgErrorKind bgClassifyErrorText(const std::string& err) {
+    if (err.find("过期") != std::string::npos || err.find("重新扫码") != std::string::npos) {
+        return BgErrorKind::AuthExpired;
+    }
+    if (err.find("版权") != std::string::npos || err.find("会员") != std::string::npos ||
+        err.find("VIP") != std::string::npos || err.find("绿钻") != std::string::npos ||
+        err.find("受限") != std::string::npos || err.find("试听") != std::string::npos) {
+        return BgErrorKind::AccessDenied;
+    }
+    if (err.find("格式") != std::string::npos || err.find("不支持") != std::string::npos ||
+        err.find("解码器") != std::string::npos) {
+        return BgErrorKind::UnsupportedCodec;
+    }
+    if (err.find("超时") != std::string::npos || err.find("连接") != std::string::npos ||
+        err.find("网络") != std::string::npos || err.find("断点") != std::string::npos) {
+        return BgErrorKind::Network;
+    }
+    if (err.find("直链") != std::string::npos) {
+        return BgErrorKind::UrlExpired;
+    }
+    if (err.find("未找到") != std::string::npos || err.find("无法打开") != std::string::npos ||
+        err.find("为空") != std::string::npos) {
+        return BgErrorKind::NotFound;
+    }
+    return BgErrorKind::Unknown;
 }
 
 enum class BgCmdId : std::uint32_t {
@@ -124,6 +189,7 @@ struct BgStatus {
     std::uint8_t accentSubG = 0;
     std::uint8_t accentSubB = 0;
     std::uint8_t netState = 0;           // BgNetState
+    std::uint8_t errorKind = 0;          // BgErrorKind: coarse cause of last failure (IPC v6)
     std::uint8_t bufferPercent = 0;      // 0..100 live prefetch fill %
     std::uint8_t retryCount = 0;         // Active reconnect/recovery attempt count
 

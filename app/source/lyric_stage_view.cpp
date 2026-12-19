@@ -1895,6 +1895,7 @@ void LyricStageRenderer::draw(
         const bool urgent = (ns == BgNetState::ResolvingUrl || ns == BgNetState::Connecting ||
                              ns == BgNetState::Buffering || ns == BgNetState::Reconnecting ||
                              ns == BgNetState::RefreshingUrl || ns == BgNetState::NetError ||
+                             ns == BgNetState::StreamError ||
                              isTrialAuthExpired);
         const float pillAlpha = urgent ? std::max(effChrome, 0.88f * chromeMix) : effChrome;
 
@@ -1939,6 +1940,16 @@ void LyricStageRenderer::draw(
                 dotCol = nvgRGB(251, 146, 60);
             } else if (ns == BgNetState::NetError) {
                 netTxt = "网络异常 · 按 A 重试";
+                dotCol = nvgRGB(239, 68, 68);
+            } else if (ns == BgNetState::StreamError) {
+                // Non-network failure: show the real cause (format/VIP/auth) instead of "网络异常"
+                std::string cause = app.statusBannerSnapshot();
+                if (cause.empty()) cause = "音源/格式异常";
+                if (cause.size() > 96) {
+                    cause.resize(96);
+                    while (!cause.empty() && (static_cast<unsigned char>(cause.back()) & 0xC0) == 0x80) cause.pop_back();
+                }
+                netTxt = cause + " · 按 A 重试";
                 dotCol = nvgRGB(239, 68, 68);
             } else if (ns == BgNetState::Streaming) {
                 if (spd > 0 || (app.cacheLimitMb() > 0 && bufPct < 100)) {

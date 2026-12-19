@@ -8,7 +8,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 NAME = "FoliaNX"
 DISPLAY_NAME = "浮叶音乐"
 AUTHOR = "huangboran"
-VERSION = "v0.2.3"
+VERSION = "v0.2.4"
 SYS_TID = "42000000000F011A"
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -143,6 +143,10 @@ def main() -> None:
         extra_licenses = [
             (ROOT / "third_party/dr_libs/LICENSE.txt", "dr_libs-LICENSE.txt"),
             (ROOT / "third_party/libtesla/LICENSE.txt", "libtesla-LICENSE.txt"),
+            (ROOT / "third_party/faad2/COPYING", "FAAD2-COPYING.txt"),
+            (ROOT / "third_party/alac/APPLE_LICENSE.txt", "ALAC-LICENSE.txt"),
+            (ROOT / "third_party/opus/COPYING", "libopus-COPYING.txt"),
+            (ROOT / "third_party/opus/LICENSE_PLEASE_READ.txt", "libopus-LICENSE_PLEASE_READ.txt"),
         ]
         for src_path, dst_name in extra_licenses:
             if src_path.exists():

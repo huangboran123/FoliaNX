@@ -783,8 +783,15 @@ public:
             const auto nst = static_cast<folia::BgNetState>(st.netState);
             std::string stateLabel = "空闲";
             Color metaCol = subText;
-            if (nst == folia::BgNetState::NetError || pst == folia::BgPlayState::Error) {
+            if (nst == folia::BgNetState::NetError) {
                 stateLabel = "网络异常 · 按A重试";
+                metaCol = Color{0xF, 0x5, 0x5, 0xF};
+            } else if (nst == folia::BgNetState::StreamError) {
+                // Show the real non-network cause (VIP/copyright/format) from statusMessage
+                stateLabel = st.statusMessage[0] ? truncateUtf8(st.statusMessage, 16) : "无法播放 · 按A重试";
+                metaCol = Color{0xF, 0x5, 0x5, 0xF};
+            } else if (pst == folia::BgPlayState::Error) {
+                stateLabel = st.statusMessage[0] ? truncateUtf8(st.statusMessage, 16) : "播放失败 · 按A重试";
                 metaCol = Color{0xF, 0x5, 0x5, 0xF};
             } else if (nst == folia::BgNetState::RefreshingUrl) {
                 stateLabel = "刷新直链中...";

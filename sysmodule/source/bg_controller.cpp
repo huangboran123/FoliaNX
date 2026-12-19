@@ -938,20 +938,15 @@ void BgServiceController::resolveAndStartTrack(
     if (!src) {
         std::lock_guard<std::mutex> lock(stateMutex_);
         statusMessage_ = "未找到对应音源模块";
-        audio_.markError(statusMessage_);
+        audio_.markErrorWithKind(statusMessage_, BgErrorKind::NotFound);
         return;
     }
 
     StreamInfo stream = src->resolveStream(track, pref);
     if (playGen_.load(std::memory_order_acquire) != gen) return;
 
-    // Smart background codec compatibility: if Navidrome raw returns M4A/AAC, request 320k MP3 transcoding!
-    if (track.source == SourceId::Navidrome && !stream.url.empty()) {
-        const std::string fmt = toLowerCopy(stream.format);
-        if (fmt == "m4a" || fmt == "aac" || fmt == "alac" || fmt == "opus") {
-            stream = src->resolveStream(track, AudioQuality::ExHigh);
-        }
-    }
+    // Background engine now decodes AAC/ADTS, M4A (AAC/ALAC), Opus and Ogg Vorbis natively,
+    // so no format-downgrade workaround is needed for Navidrome M4A/OPUS streams.
 
     if (stream.url.empty()) {
         const std::string err = stream.error.empty() ? "未能解析可用音频流" : stream.error;
@@ -959,7 +954,7 @@ void BgServiceController::resolveAndStartTrack(
             std::lock_guard<std::mutex> lock(stateMutex_);
             statusMessage_ = err;
         }
-        audio_.markError(err);
+        audio_.markErrorWithKind(err, bgClassifyErrorText(err));
         return;
     }
 
@@ -1005,8 +1000,10 @@ void BgServiceController::recoverCurrentTrackAt(double resumePosSec, bool urlExp
         if (!manualTrigger) {
             if (recoverAttempts_ >= 3) {
                 if (safePos > 0.5) lastResumePosSec_ = safePos;
-                statusMessage_ = "网络异常 · 按播放键重试";
-                audio_.setNetState(BgNetState::NetError);
+                statusMessage_ = urlExpired ? "直链已过期 · 按播放键重新获取"
+                                            : "网络异常 · 按播放键重试";
+                audio_.setNetState(urlExpired ? BgNetState::NetError : BgNetState::NetError);
+                if (urlExpired) audio_.setErrorKind(BgErrorKind::UrlExpired);
                 return;
             }
             ++recoverAttempts_;
@@ -1052,15 +1049,17 @@ void BgServiceController::playPause() {
         return;
     }
     if (st == BgPlayState::Paused) {
-        if (ns == BgNetState::NetError) {
-            recoverCurrentTrackAt(bestResumePos(), false, true);
+        if (ns == BgNetState::NetError || ns == BgNetState::StreamError) {
+            recoverCurrentTrackAt(bestResumePos(), audio_.errorKind() == BgErrorKind::UrlExpired, true);
         } else {
             audio_.setPaused(false);
         }
         return;
     }
-    if (st == BgPlayState::Error || (st == BgPlayState::Loading && ns == BgNetState::NetError)) {
-        recoverCurrentTrackAt(bestResumePos(), false, true);
+    if (st == BgPlayState::Error || ns == BgNetState::NetError || ns == BgNetState::StreamError) {
+        // Manual retry (A / overlay play). Preserve the URL-expired flag so re-resolving the
+        // stream is reflected in UI status instead of being lost as plain "reconnecting".
+        recoverCurrentTrackAt(bestResumePos(), audio_.errorKind() == BgErrorKind::UrlExpired, true);
         return;
     }
     // If Idle with a restored queue, start playing current index automatically!
@@ -1081,13 +1080,14 @@ void BgServiceController::playPause() {
 void BgServiceController::setPaused(bool paused) {
     if (!paused) {
         const BgPlayState st = audio_.state();
-        if (st == BgPlayState::Error || audio_.netState() == BgNetState::NetError) {
+        const BgNetState ns = audio_.netState();
+        if (st == BgPlayState::Error || ns == BgNetState::NetError || ns == BgNetState::StreamError) {
             double p = audio_.currentTimeSec();
             if (p <= 0.5) {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 p = lastResumePosSec_;
             }
-            recoverCurrentTrackAt(p, false, true);
+            recoverCurrentTrackAt(p, audio_.errorKind() == BgErrorKind::UrlExpired, true);
             return;
         }
     }
@@ -1284,6 +1284,7 @@ void BgServiceController::fillStatus(BgStatus& out) const {
     out.gameVolume = audio_.gameVolume();
     out.gameAudioAvailable = audio_.isGameAudioAvailable() ? 1u : 0u;
     out.netState = static_cast<std::uint8_t>(audio_.netState());
+    out.errorKind = static_cast<std::uint8_t>(audio_.errorKind());
     out.bufferPercent = audio_.bufferPercent();
     out.retryCount = audio_.retryCount();
     out.netSpeedKBps = audio_.netSpeedKBps();
@@ -1343,6 +1344,16 @@ void BgServiceController::fillStatus(BgStatus& out) const {
     if (audio_.state() == BgPlayState::Error) {
         std::string err = audio_.lastError();
         if (!err.empty()) msg = err;
+    }
+    // When the engine already failed with a classified cause but the controller's generic
+    // banner is still showing, surface the precise cause label instead of "网络异常".
+    if (out.errorKind != static_cast<std::uint8_t>(BgErrorKind::None) &&
+        out.errorKind != static_cast<std::uint8_t>(BgErrorKind::Network) &&
+        audio_.state() == BgPlayState::Error) {
+        const BgErrorKind k = static_cast<BgErrorKind>(out.errorKind);
+        if (msg.empty() || msg.find("网络异常") != std::string::npos) {
+            msg = bgErrorKindLabel(k);
+        }
     }
     bgCopyStr(out.statusMessage, sizeof(out.statusMessage), msg);
 }

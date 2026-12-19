@@ -874,6 +874,10 @@ void AudioEngine::stop() {
 }
 
 void AudioEngine::markError(const std::string& errMsg) {
+    markErrorWithKind(errMsg, bgClassifyErrorText(errMsg));
+}
+
+void AudioEngine::markErrorWithKind(const std::string& errMsg, BgErrorKind kind) {
     generation_.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lock(cmdMutex_);
@@ -886,7 +890,11 @@ void AudioEngine::markError(const std::string& errMsg) {
         lastError_ = errMsg;
     }
     ring_.clear();
-    netState_.store(BgNetState::NetError, std::memory_order_release);
+    // Only real transport failures are NetError; codec/copyright/auth failures keep their own state.
+    const bool isNet = (kind == BgErrorKind::Network || kind == BgErrorKind::UrlExpired ||
+                        kind == BgErrorKind::Unknown);
+    errorKind_.store(kind, std::memory_order_release);
+    netState_.store(isNet ? BgNetState::NetError : BgNetState::StreamError, std::memory_order_release);
     netSpeedKBps_.store(0, std::memory_order_release);
     state_.store(PlaybackState::Error, std::memory_order_release);
     cmdCv_.notify_all();
@@ -1167,10 +1175,31 @@ void AudioEngine::decodeThreadMain() {
             bool urlExpired = false;
             if (!openDecoder(openReq, openDur, openStartPos, openCacheOpt, urlExpired)) {
                 if (generation_.load(std::memory_order_acquire) == activeGen && !quitting_.load(std::memory_order_acquire)) {
-                    netState_.store(BgNetState::NetError, std::memory_order_release);
-                    state_.store(PlaybackState::Error, std::memory_order_release);
+                    const std::string err = lastError();
                     const bool isHttpUrl = (openReq.url.rfind("http://", 0) == 0 || openReq.url.rfind("https://", 0) == 0);
-                    if (isHttpUrl) {
+                    // Classify: only genuine transport failures are NetError and trigger auto-reconnect.
+                    // Decoder/format/copyright failures are deterministic -> StreamError + stop, no retry loop!
+                    BgErrorKind kind = BgErrorKind::Unknown;
+                    if (urlExpired) {
+                        kind = BgErrorKind::UrlExpired;
+                    } else if (err.find("解码") != std::string::npos || err.find("重采样") != std::string::npos ||
+                               err.find("解码器") != std::string::npos) {
+                        kind = BgErrorKind::DecodeFailed;
+                    } else if (err.find("格式") != std::string::npos || err.find("封装") != std::string::npos) {
+                        kind = BgErrorKind::UnsupportedCodec;
+                    } else if (err.find("超时") != std::string::npos || err.find("连接") != std::string::npos ||
+                               err.find("断点") != std::string::npos) {
+                        kind = BgErrorKind::Network;
+                    } else if (!isHttpUrl) {
+                        kind = BgErrorKind::NotFound;
+                    } else {
+                        kind = BgErrorKind::Network;
+                    }
+                    errorKind_.store(kind, std::memory_order_release);
+                    const bool isNet = (kind == BgErrorKind::Network || kind == BgErrorKind::UrlExpired);
+                    netState_.store(isNet ? BgNetState::NetError : BgNetState::StreamError, std::memory_order_release);
+                    state_.store(PlaybackState::Error, std::memory_order_release);
+                    if (isHttpUrl && isNet) {
                         std::function<void(double, bool)> rcb;
                         {
                             std::lock_guard<std::mutex> cl(cbMutex_);

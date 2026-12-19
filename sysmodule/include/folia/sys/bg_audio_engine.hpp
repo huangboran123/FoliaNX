@@ -55,6 +55,7 @@ public:
     void togglePause();
     void seekTo(double targetSec);
     void markError(const std::string& errMsg);
+    void markErrorWithKind(const std::string& errMsg, BgErrorKind kind);
 
     void setMusicVolume(float vol);
     float musicVolume() const { return musicVolume_.load(std::memory_order_acquire); }
@@ -67,7 +68,20 @@ public:
 
     BgPlayState state() const { return state_.load(std::memory_order_acquire); }
     BgNetState netState() const { return netState_.load(std::memory_order_acquire); }
-    void setNetState(BgNetState st) { netState_.store(st, std::memory_order_release); }
+    void setNetState(BgNetState st) {
+        netState_.store(st, std::memory_order_release);
+        if (st == BgNetState::StreamError || st == BgNetState::NetError) {
+            const BgErrorKind cur = errorKind_.load(std::memory_order_acquire);
+            if (cur == BgErrorKind::None) {
+                errorKind_.store(st == BgNetState::NetError ? BgErrorKind::Network : BgErrorKind::Unknown,
+                                 std::memory_order_release);
+            }
+        } else {
+            errorKind_.store(BgErrorKind::None, std::memory_order_release);
+        }
+    }
+    BgErrorKind errorKind() const { return errorKind_.load(std::memory_order_acquire); }
+    void setErrorKind(BgErrorKind k) { errorKind_.store(k, std::memory_order_release); }
     std::uint8_t bufferPercent() const { return bufferPercent_.load(std::memory_order_acquire); }
     std::uint8_t retryCount() const { return retryCount_.load(std::memory_order_acquire); }
     std::uint16_t netSpeedKBps() const { return netSpeedKBps_.load(std::memory_order_acquire); }
@@ -94,6 +108,7 @@ private:
     std::atomic<std::uint64_t> generation_{0};
     std::atomic<BgPlayState> state_{BgPlayState::Idle};
     std::atomic<BgNetState> netState_{BgNetState::Idle};
+    std::atomic<BgErrorKind> errorKind_{BgErrorKind::None};
     std::atomic<std::uint8_t> bufferPercent_{0};
     std::atomic<std::uint8_t> retryCount_{0};
     std::atomic<std::uint16_t> netSpeedKBps_{0};

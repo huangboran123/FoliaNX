@@ -327,6 +327,21 @@ extern stb_vorbis * stb_vorbis_open_file_section(FILE *f, int close_handle_on_cl
 // confused.
 #endif
 
+// ---- FoliaNX streaming callback extension (custom pull I/O) ----
+// origin values match stdio: 0=SEEK_SET, 1=SEEK_CUR, 2=SEEK_END.
+typedef struct stb_vorbis_io
+{
+   void *user;
+   int (*read)(void *user, void *dst, int n);                // return bytes read (0 = EOF/error)
+   int (*seek)(void *user, stb_vorbis_int64 offset, int origin); // return nonzero on success
+   stb_vorbis_int64 (*tell)(void *user);                     // return absolute stream offset
+   stb_vorbis_int64 length;                                  // total stream length in bytes, or -1 if unknown
+} stb_vorbis_io;
+
+extern stb_vorbis * stb_vorbis_open_callbacks(const stb_vorbis_io *io,
+                                  int *error, const stb_vorbis_alloc *alloc_buffer);
+// create a pull-mode decoder over custom read/seek/tell callbacks (random access required).
+
 extern int stb_vorbis_seek_frame(stb_vorbis *f, unsigned int sample_number);
 extern int stb_vorbis_seek_frame64(stb_vorbis *f, stb_vorbis_int64 sample_number);
 extern int stb_vorbis_seek(stb_vorbis *f, unsigned int sample_number);
@@ -806,6 +821,8 @@ struct stb_vorbis
    uint8 *stream;
    uint8 *stream_start;
    uint8 *stream_end;
+
+   const stb_vorbis_io *io; // FoliaNX: non-NULL when using callback I/O (stream stays NULL)
 
    uint32 stream_len;
 
@@ -1356,6 +1373,12 @@ static uint8 get8(vorb *z)
       return *z->stream++;
    }
 
+   if (z->io) {
+      uint8 c = 0;
+      if (z->io->read(z->io->user, &c, 1) != 1) { z->eof = TRUE; return 0; }
+      return c;
+   }
+
    #ifndef STB_VORBIS_NO_STDIO
    {
    int c = fgetc(z->f);
@@ -1393,6 +1416,12 @@ static int getn(vorb *z, uint8 *data, int n)
       return 1;
    }
 
+   if (z->io) {
+      if (n <= 0) return 1;
+      if (z->io->read(z->io->user, data, n) != n) { z->eof = 1; return 0; }
+      return 1;
+   }
+
    #ifndef STB_VORBIS_NO_STDIO
    if (fread(data, n, 1, z->f) == 1)
       return 1;
@@ -1408,6 +1437,10 @@ static void skip(vorb *z, int n)
    if (USE_MEMORY(z)) {
       z->stream += n;
       if (z->stream >= z->stream_end) z->eof = 1;
+      return;
+   }
+   if (z->io) {
+      if (!z->io->seek(z->io->user, n, 1)) z->eof = 1;
       return;
    }
    #ifndef STB_VORBIS_NO_STDIO
@@ -1435,6 +1468,11 @@ static int set_file_offset(stb_vorbis *f, stb_vorbis_int64 loc)
          f->stream = f->stream_start + loc;
          return 1;
       }
+   }
+   if (f->io) {
+      if (loc < 0 || loc > ((stb_vorbis_int64)1 << 62)) { f->eof = 1; return 0; }
+      if (!f->io->seek(f->io->user, loc, 0)) { f->eof = 1; return 0; }
+      return 1;
    }
    #ifndef STB_VORBIS_NO_STDIO
    // reject negative or huge offsets
@@ -4671,6 +4709,7 @@ unsigned int stb_vorbis_get_file_offset(stb_vorbis *f)
    if (f->push_mode) return 0;
    #endif
    if (USE_MEMORY(f)) return (unsigned int) (f->stream - f->stream_start);
+   if (f->io) return (unsigned int) f->io->tell(f->io->user);
    #ifndef STB_VORBIS_NO_STDIO
    return (unsigned int) (ftell(f->f) - f->f_start);
    #endif
@@ -5244,6 +5283,34 @@ stb_vorbis * stb_vorbis_open_filename(const char *filename, int *error, const st
    return NULL;
 }
 #endif // STB_VORBIS_NO_STDIO
+
+stb_vorbis * stb_vorbis_open_callbacks(const stb_vorbis_io *io, int *error, const stb_vorbis_alloc *alloc)
+{
+   stb_vorbis *f, p;
+   if (!io || !io->read || !io->seek || !io->tell) {
+      if (error) *error = VORBIS_unexpected_eof;
+      return NULL;
+   }
+   vorbis_init(&p, alloc);
+   p.io = io;
+   p.stream = NULL;
+   p.stream_start = NULL;
+   p.stream_end = NULL;
+   p.stream_len = (io->length > 0 && io->length < 0xFFFFFFFFLL) ? (uint32)io->length : 0;
+   p.push_mode = FALSE;
+   if (start_decoder(&p)) {
+      f = vorbis_alloc(&p);
+      if (f) {
+         *f = p;
+         vorbis_pump_first_frame(f);
+         if (error) *error = VORBIS__no_error;
+         return f;
+      }
+   }
+   if (error) *error = p.error;
+   vorbis_deinit(&p);
+   return NULL;
+}
 
 stb_vorbis * stb_vorbis_open_memory(const unsigned char *data, int len, int *error, const stb_vorbis_alloc *alloc)
 {

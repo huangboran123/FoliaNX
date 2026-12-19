@@ -11,6 +11,7 @@ add_compile_definitions(__SWITCH__ FOLIANX_SWITCH=1 FOLIANX_SYSMODULE=1 FOLIANX_
 # Only the minimal pure-core sources needed for 4-source streaming + lyrics + vault (zero FFmpeg/curl/Borealis!)
 set(CORE_SYS_SOURCES
     "${ROOT}/core/source/audio_cache.cpp"
+    "${ROOT}/core/source/audio_probe.cpp"
     "${ROOT}/core/source/color_extractor.cpp"
     "${ROOT}/core/source/crypto_vault.cpp"
     "${ROOT}/core/source/lyric_parser.cpp"
@@ -31,7 +32,69 @@ set(SYS_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/source/main.cpp"
 )
 
-add_executable(folia_sys ${CORE_SYS_SOURCES} ${SYS_SOURCES})
+# Lightweight third-party audio decoders for the background engine:
+# FAAD2 (AAC, GPL-2.0+), Apple ALAC (Apache-2.0), libopus (BSD-3-Clause).
+# Note: FAAD2 is built as float (not FIXED_POINT) with the source-specific defines below.
+set(FAAD2_DIR "${ROOT}/third_party/faad2")
+file(GLOB FAAD2_SOURCES "${FAAD2_DIR}/libfaad/*.c")
+
+set(OPUS_DIR "${ROOT}/third_party/opus")
+set(OPUS_SOURCES
+    "${OPUS_DIR}/src/opus.c"
+    "${OPUS_DIR}/src/opus_decoder.c"
+    "${OPUS_DIR}/src/opus_multistream.c"
+    "${OPUS_DIR}/src/opus_multistream_decoder.c"
+    "${OPUS_DIR}/src/repacketizer.c"
+    "${OPUS_DIR}/src/opus_projection_decoder.c"
+    "${OPUS_DIR}/src/mapping_matrix.c"
+    "${OPUS_DIR}/src/extensions.c"
+    "${OPUS_DIR}/celt/bands.c"
+    "${OPUS_DIR}/celt/celt.c"
+    "${OPUS_DIR}/celt/celt_decoder.c"
+    "${OPUS_DIR}/celt/celt_lpc.c"
+    "${OPUS_DIR}/celt/cwrs.c"
+    "${OPUS_DIR}/celt/entcode.c"
+    "${OPUS_DIR}/celt/entdec.c"
+    "${OPUS_DIR}/celt/entenc.c"
+    "${OPUS_DIR}/celt/kiss_fft.c"
+    "${OPUS_DIR}/celt/laplace.c"
+    "${OPUS_DIR}/celt/mathops.c"
+    "${OPUS_DIR}/celt/mdct.c"
+    "${OPUS_DIR}/celt/modes.c"
+    "${OPUS_DIR}/celt/pitch.c"
+    "${OPUS_DIR}/celt/quant_bands.c"
+    "${OPUS_DIR}/celt/rate.c"
+    "${OPUS_DIR}/celt/vq.c"
+)
+file(GLOB OPUS_SILK_SOURCES "${OPUS_DIR}/silk/*.c" "${OPUS_DIR}/silk/float/*.c")
+
+set(ALAC_DIR "${ROOT}/third_party/alac")
+set(ALAC_SOURCES
+    "${ALAC_DIR}/ALACBitUtilities.c"
+    "${ALAC_DIR}/EndianPortable.c"
+    "${ALAC_DIR}/ag_dec.c"
+    "${ALAC_DIR}/dp_dec.c"
+    "${ALAC_DIR}/matrix_dec.c"
+    "${ALAC_DIR}/ALACDecoder.cpp"
+)
+
+# Keep the decoder code quiet under the sysmodule's -Wall -Wextra (third-party warnings would drown real ones).
+set(THIRD_PARTY_AUDIO_SOURCES ${FAAD2_SOURCES} ${OPUS_SOURCES} ${OPUS_SILK_SOURCES} ${ALAC_SOURCES})
+set_source_files_properties(${THIRD_PARTY_AUDIO_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-O2")
+set_source_files_properties(${FAAD2_SOURCES} PROPERTIES COMPILE_DEFINITIONS
+    "HAVE_INTTYPES_H=1;HAVE_STDINT_H=1;HAVE_STRING_H=1;HAVE_STRINGS_H=1;HAVE_SYS_TYPES_H=1;HAVE_SYS_STAT_H=1;PACKAGE_VERSION=\"2.11.4\";FAAD2_VERSION=\"2.11.4\"")
+set_source_files_properties(${OPUS_SOURCES} ${OPUS_SILK_SOURCES} PROPERTIES COMPILE_DEFINITIONS
+    "HAVE_CONFIG_H=1;OPUS_BUILD=1;VAR_ARRAYS=1;OPUS_ENABLE_FLOAT_API=1")
+# Per-library include dirs only: FAAD2 and libopus both ship a header named "structs.h", so neither
+# may be visible to the other's translation units.
+set_source_files_properties(${FAAD2_SOURCES} PROPERTIES INCLUDE_DIRECTORIES
+    "${FAAD2_DIR}/libfaad;${FAAD2_DIR}/include")
+set_source_files_properties(${OPUS_SOURCES} ${OPUS_SILK_SOURCES} PROPERTIES INCLUDE_DIRECTORIES
+    "${OPUS_DIR}/include;${OPUS_DIR};${OPUS_DIR}/celt;${OPUS_DIR}/silk;${OPUS_DIR}/silk/float;${OPUS_DIR}/src")
+set_source_files_properties(${ALAC_SOURCES} PROPERTIES INCLUDE_DIRECTORIES
+    "${ALAC_DIR}")
+
+add_executable(folia_sys ${CORE_SYS_SOURCES} ${SYS_SOURCES} ${THIRD_PARTY_AUDIO_SOURCES})
 
 set_target_properties(folia_sys PROPERTIES
     CXX_STANDARD 17
@@ -47,6 +110,7 @@ target_include_directories(folia_sys PRIVATE
 
 target_include_directories(folia_sys SYSTEM PRIVATE
     "${ROOT}/third_party"
+    "${ROOT}/third_party/minimp4"
     "${FOLIANX_BOREALIS_DIR}/library/lib/extern/nlohmann/include"
     "${MEDIA_PORTLIBS}/include"
     "${DKP}/portlibs/switch/include"

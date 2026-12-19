@@ -3,7 +3,7 @@ project(FoliaNXSwitch LANGUAGES C CXX)
 
 set(FOLIANX_APP_NAME "浮叶音乐")
 set(FOLIANX_AUTHOR "huangboran")
-set(FOLIANX_VERSION "v0.2.3")
+set(FOLIANX_VERSION "v0.2.4")
 set(FOLIANX_BOREALIS_DIR "" CACHE PATH "Pinned xfangfang/borealis checkout")
 set(MEDIA_PORTLIBS "$ENV{DEVKITPRO}/portlibs/switch" CACHE PATH "Switch FFmpeg/mbedTLS/FreeType/Mesa portlibs")
 set(GLFW_PORTLIBS "$ENV{DEVKITPRO}/portlibs/switch" CACHE PATH "Switch glfw3 portlibs")
@@ -43,6 +43,7 @@ add_subdirectory("${FOLIANX_BOREALIS_DIR}/library" borealis-build)
 
 set(CORE_SOURCES
     "${ROOT}/core/source/audio_cache.cpp"
+    "${ROOT}/core/source/audio_probe.cpp"
     "${ROOT}/core/source/crypto_vault.cpp"
     "${ROOT}/core/source/lyric_parser.cpp"
     "${ROOT}/core/source/amll_lyrics.cpp"

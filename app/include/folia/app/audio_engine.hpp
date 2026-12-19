@@ -62,6 +62,7 @@ public:
     void togglePause();
     void seekTo(double targetSec);
     void markError(const std::string& errMsg);
+    void markErrorWithKind(const std::string& errMsg, BgErrorKind kind);
 
     void setDspParams(const DspParams& params);
     DspParams getDspParams() const;
@@ -76,6 +77,8 @@ public:
     bool isPaused() const { return state() == PlaybackState::Paused; }
     BgNetState netState() const { return netState_.load(std::memory_order_acquire); }
     void setNetState(BgNetState st) { netState_.store(st, std::memory_order_release); }
+    BgErrorKind errorKind() const { return errorKind_.load(std::memory_order_acquire); }
+    void setErrorKind(BgErrorKind k) { errorKind_.store(k, std::memory_order_release); }
     std::uint8_t bufferPercent() const { return bufferPercent_.load(std::memory_order_acquire); }
     std::uint8_t retryCount() const { return retryCount_.load(std::memory_order_acquire); }
     std::uint16_t netSpeedKBps() const { return netSpeedKBps_.load(std::memory_order_acquire); }
@@ -101,6 +104,7 @@ private:
     std::atomic<bool> quitting_{false};
     std::atomic<PlaybackState> state_{PlaybackState::Idle};
     std::atomic<BgNetState> netState_{BgNetState::Idle};
+    std::atomic<BgErrorKind> errorKind_{BgErrorKind::None};
     std::atomic<std::uint8_t> bufferPercent_{0};
     std::atomic<std::uint8_t> retryCount_{0};
     std::atomic<std::uint16_t> netSpeedKBps_{0};

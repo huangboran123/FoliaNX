@@ -40,6 +40,32 @@
 #include "stb/stb_vorbis.c"
 #pragma GCC diagnostic pop
 
+// Additional lightweight decoders (zero FFmpeg): AAC (FAAD2), ALAC (Apple open source),
+// Ogg Opus (libopus), MP4/M4A demux (minimp4), AIFF (built-in PCM parser).
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#pragma GCC diagnostic ignored "-Wcast-function-type"
+#include "faad2/include/neaacdec.h"
+#include "alac/ALACDecoder.h"
+#include "alac/ALACBitUtilities.h"
+#include "opus/include/opus.h"
+#include "opus/include/opus_multistream.h"
+#define MINIMP4_IMPLEMENTATION
+#define MP4D_INFO_SUPPORTED 1
+#define MP4D_TIMESTAMPS_SUPPORTED 1
+#define MP4D_AVC_SUPPORTED 0
+#define MP4D_HEVC_SUPPORTED 0
+#define MP4D_AV1_SUPPORTED 0
+#define MP4D_PRINT_INFO_SUPPORTED 0
+#include "minimp4/minimp4.h"
+#pragma GCC diagnostic pop
+
+#include "folia/audio_probe.hpp"
+
 namespace folia::sys {
 namespace {
 
@@ -1209,8 +1235,243 @@ enum class CodecKind {
     Mp3,
     Flac,
     Wav,
-    Ogg,
+    Ogg,       // Ogg Vorbis (stb_vorbis)
+    Aac,       // ADTS AAC (FAAD2)
+    M4aAac,    // ISOBMFF AAC (minimp4 + FAAD2)
+    M4aAlac,   // ISOBMFF Apple Lossless (minimp4 + ALACDecoder)
+    Opus,      // Ogg Opus (libopus)
+    Aiff,      // AIFF/AIFC PCM (built-in)
 };
+
+inline std::uint16_t rdLE16(const std::uint8_t* p) {
+    return static_cast<std::uint16_t>(p[0]) | static_cast<std::uint16_t>(static_cast<std::uint16_t>(p[1]) << 8);
+}
+inline std::uint32_t rdLE32(const std::uint8_t* p) {
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+inline std::uint64_t rdLE64(const std::uint8_t* p) {
+    return static_cast<std::uint64_t>(rdLE32(p)) | (static_cast<std::uint64_t>(rdLE32(p + 4)) << 32);
+}
+inline std::uint16_t rdBE16(const std::uint8_t* p) {
+    return static_cast<std::uint16_t>(static_cast<std::uint16_t>(p[0]) << 8) | static_cast<std::uint16_t>(p[1]);
+}
+inline std::uint32_t rdBE32(const std::uint8_t* p) {
+    return (static_cast<std::uint32_t>(p[0]) << 24) | (static_cast<std::uint32_t>(p[1]) << 16) |
+           (static_cast<std::uint32_t>(p[2]) << 8) | static_cast<std::uint32_t>(p[3]);
+}
+inline std::uint64_t rdBE64(const std::uint8_t* p) {
+    return (static_cast<std::uint64_t>(rdBE32(p)) << 32) | static_cast<std::uint64_t>(rdBE32(p + 4));
+}
+
+// Random-access DemuxByteSource adapter over AsyncByteStream (safe: seeks before read).
+class StreamDemuxSource final : public DemuxByteSource {
+public:
+    explicit StreamDemuxSource(AsyncByteStream* s) : s_(s) {}
+    bool isAborted() const override { return !s_ || s_->aborted(); }
+    std::size_t readAt(std::int64_t offset, std::uint8_t* dst, std::size_t len) override {
+        if (!s_ || offset < 0 || !dst || len == 0) return 0;
+        if (s_->tell() != offset && !s_->seek(offset, SEEK_SET)) return 0;
+        return s_->read(dst, len);
+    }
+    std::int64_t size() const override { return s_ ? s_->totalSize() : -1; }
+private:
+    AsyncByteStream* s_ = nullptr;
+};
+
+// Buffered random-access adapter backing stb_vorbis callback I/O (FoliaNX patch).
+struct StbVorbisIo {
+    AsyncByteStream* s = nullptr;
+    std::vector<std::uint8_t> buf;
+    std::int64_t base = 0;
+    std::size_t pos = 0;
+    std::size_t len = 0;
+
+    void reset(AsyncByteStream* stream) {
+        s = stream;
+        base = 0;
+        pos = 0;
+        len = 0;
+        if (buf.size() != 32 * 1024) buf.resize(32 * 1024);
+    }
+    bool fill() {
+        if (!s || s->aborted()) return false;
+        base += static_cast<std::int64_t>(len);
+        const std::int64_t total = s->totalSize();
+        if (total >= 0 && base >= total) { pos = 0; len = 0; return false; }
+        if (!s->seek(base, SEEK_SET)) { pos = 0; len = 0; return false; }
+        const std::size_t got = s->read(buf.data(), buf.size());
+        pos = 0;
+        len = got;
+        return got > 0;
+    }
+    int read(void* dst, int n) {
+        if (!dst || n <= 0) return 0;
+        auto* out = static_cast<std::uint8_t*>(dst);
+        int done = 0;
+        while (done < n) {
+            if (pos >= len && !fill()) break;
+            const std::size_t take = std::min<std::size_t>(static_cast<std::size_t>(n - done), len - pos);
+            std::memcpy(out + done, buf.data() + pos, take);
+            pos += take;
+            done += static_cast<int>(take);
+        }
+        return done;
+    }
+    int seek(std::int64_t off, int origin) {
+        if (!s) return 0;
+        std::int64_t next = 0;
+        if (origin == 0) {
+            next = off;
+        } else if (origin == 1) {
+            next = base + static_cast<std::int64_t>(pos) + off;
+        } else {
+            const std::int64_t total = s->totalSize();
+            if (total < 0) return 0;
+            next = total + off;
+        }
+        if (next < 0) next = 0;
+        if (next >= base && next <= base + static_cast<std::int64_t>(len)) {
+            pos = static_cast<std::size_t>(next - base);
+            return 1;
+        }
+        base = next;
+        pos = 0;
+        len = 0;
+        return 1;
+    }
+    std::int64_t tell() const { return base + static_cast<std::int64_t>(pos); }
+
+    static int cbRead(void* u, void* dst, int n) { return static_cast<StbVorbisIo*>(u)->read(dst, n); }
+    static int cbSeek(void* u, stb_vorbis_int64 off, int origin) {
+        return static_cast<StbVorbisIo*>(u)->seek(static_cast<std::int64_t>(off), origin);
+    }
+    static stb_vorbis_int64 cbTell(void* u) { return static_cast<stb_vorbis_int64>(static_cast<StbVorbisIo*>(u)->tell()); }
+};
+
+struct OggPage {
+    std::uint8_t headerType = 0;
+    std::int64_t granule = -1;
+    std::uint32_t serial = 0;
+    std::vector<std::uint8_t> lacing;
+    std::vector<std::uint8_t> body;
+};
+
+bool readOggPage(BufferedSequentialReader& r, OggPage& pg) {
+    for (;;) {
+        int c = r.readByte();
+        if (c < 0) return false;
+        if (c != 'O') continue;
+        std::uint8_t tag[3];
+        if (!r.readBytes(tag, 3)) return false;
+        if (tag[0] == 'g' && tag[1] == 'g' && tag[2] == 'S') break;
+        r.seekRelative(-3);
+    }
+    std::uint8_t hdr[23];
+    if (!r.readBytes(hdr, 23)) return false;
+    pg.headerType = hdr[0];
+    pg.granule = static_cast<std::int64_t>(rdLE64(hdr + 2));
+    pg.serial = rdLE32(hdr + 10);
+    const int nseg = hdr[22];
+    pg.lacing.resize(static_cast<std::size_t>(nseg));
+    if (nseg > 0 && !r.readBytes(pg.lacing.data(), static_cast<std::size_t>(nseg))) return false;
+    std::size_t bodyLen = 0;
+    for (std::uint8_t l : pg.lacing) bodyLen += l;
+    pg.body.resize(bodyLen);
+    if (bodyLen > 0 && !r.readBytes(pg.body.data(), bodyLen)) return false;
+    return true;
+}
+
+// Streaming Ogg packet extractor (handles packets spanning pages and resync after seek).
+struct OggPacketReader {
+    BufferedSequentialReader* r = nullptr;
+    OggPage page;
+    bool havePage = false;
+    std::size_t seg = 0;
+    std::size_t bodyPos = 0;
+    std::uint32_t serial = 0;
+    bool serialSet = false;
+    bool lastPacketAtPageEnd = false;
+    std::int64_t lastPacketPageGranule = -1;
+
+    void reset(BufferedSequentialReader* reader) {
+        r = reader;
+        havePage = false;
+        seg = 0;
+        bodyPos = 0;
+        serial = 0;
+        serialSet = false;
+        page = OggPage{};
+    }
+    void seekAbsolute(std::int64_t off) {
+        if (r) r->seekAbsolute(off);
+        havePage = false;
+        seg = 0;
+        bodyPos = 0;
+        page = OggPage{};
+    }
+    bool nextPage() {
+        for (;;) {
+            if (!r) return false;
+            OggPage p;
+            if (!readOggPage(*r, p)) { havePage = false; return false; }
+            if (!serialSet) { serial = p.serial; serialSet = true; }
+            if (p.serial != serial) continue;
+            page = std::move(p);
+            havePage = true;
+            seg = 0;
+            bodyPos = 0;
+            return true;
+        }
+    }
+    bool nextPacket(std::vector<std::uint8_t>& out) {
+        out.clear();
+        bool collecting = false;
+        for (;;) {
+            if (havePage && seg >= page.lacing.size()) {
+                havePage = false;
+            }
+            if (!havePage) {
+                if (!nextPage()) return false;
+                if (((page.headerType & 0x01) != 0) && !collecting) {
+                    // Continued packet with no start: discard its remaining segments
+                    while (seg < page.lacing.size()) {
+                        const std::uint8_t l = page.lacing[seg++];
+                        bodyPos += l;
+                        if (l < 255) break;
+                    }
+                }
+                if (seg >= page.lacing.size()) { havePage = false; continue; }
+            }
+            if (bodyPos > page.body.size()) { havePage = false; return false; }
+            const std::uint8_t l = page.lacing[seg++];
+            if (bodyPos + l > page.body.size()) { havePage = false; return false; }
+            out.insert(out.end(), page.body.begin() + static_cast<std::ptrdiff_t>(bodyPos),
+                       page.body.begin() + static_cast<std::ptrdiff_t>(bodyPos + l));
+            bodyPos += l;
+            collecting = true;
+            if (l < 255) {
+                lastPacketAtPageEnd = (seg >= page.lacing.size());
+                lastPacketPageGranule = page.granule;
+                return true;
+            }
+        }
+    }
+};
+
+int mp4OnRead(int64_t offset, void* buffer, size_t size, void* token) {
+    AsyncByteStream* s = static_cast<AsyncByteStream*>(token);
+    if (!s || !buffer || offset < 0) return -1;
+    if (s->tell() != offset && !s->seek(offset, SEEK_SET)) return -1;
+    auto* dst = static_cast<std::uint8_t*>(buffer);
+    std::size_t done = 0;
+    while (done < size) {
+        const std::size_t got = s->read(dst + done, size - done);
+        if (got == 0) break;
+        done += got;
+    }
+    return done == size ? 0 : -1;
+}
 
 struct ActiveDecoder {
     CodecKind kind = CodecKind::None;
@@ -1220,7 +1481,60 @@ struct ActiveDecoder {
     drflac* flac = nullptr;
     drwav wav{};
     stb_vorbis* vorbis = nullptr;
-    std::vector<std::uint8_t> vorbisMemBuf;
+    StbVorbisIo vorbisIo;
+    stb_vorbis_io vorbisCb{};
+
+    // AAC (FAAD2)
+    NeAACDecHandle aac = nullptr;
+    std::vector<std::uint8_t> aacBuf;
+    std::size_t aacPos = 0;
+    bool aacInputEof = false;
+    int aacErrorCount = 0;
+
+    // MP4 / M4A demux (minimp4)
+    MP4D_demux_t mp4{};
+    bool mp4Open = false;
+    int mp4Track = -1;
+    std::uint32_t mp4SampleCount = 0;
+    std::uint32_t mp4NextSample = 0;
+    std::uint64_t mp4PendingSkip = 0;
+    std::vector<std::uint8_t> mp4FrameBuf;
+
+    // ALAC
+    std::unique_ptr<ALACDecoder> alac;
+    int alacBitDepth = 16;
+    std::uint32_t alacFrameLength = 4096;
+    std::vector<std::uint8_t> alacOutBuf;
+
+    // Ogg Opus
+    std::unique_ptr<StreamDemuxSource> opusSrc;
+    std::unique_ptr<BufferedSequentialReader> opusReader;
+    OggPacketReader ogg;
+    OpusDecoder* opusDec = nullptr;
+    OpusMSDecoder* opusMsDec = nullptr;
+    int opusChannels = 2;
+    int opusPreSkip = 0;
+    std::int64_t opusGranule = 0;
+    std::int64_t opusOutputFloor = 0;
+    std::int64_t opusTotalPcmFrames = -1;
+    bool opusEof = false;
+    bool opusNeedResumeSync = false;
+    std::int64_t opusFirstAudioOffset = 0;
+    std::vector<std::vector<std::uint8_t>> opusResumePackets;
+    std::vector<float> opusDecodeBuf;
+
+    // AIFF
+    std::int64_t aiffDataStart = 0;
+    std::int64_t aiffDataBytes = 0;
+    int aiffBytesPerSample = 2;
+    int aiffFloatBytes = 0;
+    bool aiffBigEndian = true;
+    std::uint64_t aiffTotalFrames = 0;
+    std::vector<std::uint8_t> aiffRawBuf;
+
+    // Pending PCM for streaming decoders (interleaved stereo float)
+    std::vector<float> pcmPending;
+    std::size_t pcmPendingPos = 0;
 
     int sampleRate = 48000;
     int channels = 2;
@@ -1238,6 +1552,60 @@ struct ActiveDecoder {
     float prevR = 0.0f;
 
     void close() {
+        if (aac) {
+            NeAACDecClose(aac);
+            aac = nullptr;
+        }
+        if (mp4Open) {
+            MP4D_close(&mp4);
+            std::memset(&mp4, 0, sizeof(mp4));
+            mp4Open = false;
+        }
+        mp4Track = -1;
+        mp4SampleCount = 0;
+        mp4NextSample = 0;
+        mp4PendingSkip = 0;
+        mp4FrameBuf.clear();
+        mp4FrameBuf.shrink_to_fit();
+        alac.reset();
+        if (opusDec) {
+            opus_decoder_destroy(opusDec);
+            opusDec = nullptr;
+        }
+        if (opusMsDec) {
+            opus_multistream_decoder_destroy(opusMsDec);
+            opusMsDec = nullptr;
+        }
+        ogg.reset(nullptr);
+        opusReader.reset();
+        opusSrc.reset();
+        opusResumePackets.clear();
+        opusDecodeBuf.clear();
+        opusDecodeBuf.shrink_to_fit();
+        opusEof = false;
+        opusNeedResumeSync = false;
+        opusGranule = 0;
+        opusOutputFloor = 0;
+        opusTotalPcmFrames = -1;
+        opusPreSkip = 0;
+        opusFirstAudioOffset = 0;
+        aiffDataStart = 0;
+        aiffDataBytes = 0;
+        aiffBytesPerSample = 2;
+        aiffFloatBytes = 0;
+        aiffBigEndian = true;
+        aiffTotalFrames = 0;
+        aiffRawBuf.clear();
+        aiffRawBuf.shrink_to_fit();
+        pcmPending.clear();
+        pcmPendingPos = 0;
+        aacBuf.clear();
+        aacBuf.shrink_to_fit();
+        aacPos = 0;
+        aacInputEof = false;
+        aacErrorCount = 0;
+        alacOutBuf.clear();
+        alacOutBuf.shrink_to_fit();
         if (kind == CodecKind::Mp3) {
             drmp3_uninit(&mp3);
         } else if (kind == CodecKind::Flac && flac) {
@@ -1249,8 +1617,6 @@ struct ActiveDecoder {
             stb_vorbis_close(vorbis);
             vorbis = nullptr;
         }
-        vorbisMemBuf.clear();
-        vorbisMemBuf.shrink_to_fit();
         stream.close();
         mp3Bridge.baseOffset = 0;
         knownBitrateKbps = 0;
@@ -1287,7 +1653,10 @@ struct ActiveDecoder {
             return false;
         }
 
-        std::uint8_t magic[16]{};
+        fallbackDurSec = fallbackDurSecArg;
+        knownBitrateKbps = info.bitrateKbps;
+
+        std::uint8_t magic[128]{};
         const std::size_t hdrLen = stream.peekHeader(magic, sizeof(magic));
         if (hdrLen < 4) {
             errOut = "音频流数据为空";
@@ -1295,12 +1664,22 @@ struct ActiveDecoder {
             return false;
         }
 
-        auto hasMagic = [&](const char* tag) {
-            return hdrLen >= 4 && std::memcmp(magic, tag, 4) == 0;
-        };
+        // Compute ID3v2 prefix length (handled by container detection and MP3/AAC start offset).
+        std::size_t id3Size = 0;
+        if (hdrLen >= 10 && magic[0] == 'I' && magic[1] == 'D' && magic[2] == '3') {
+            const std::int64_t id3Sz =
+                ((static_cast<std::int64_t>(magic[6] & 0x7Fu) << 21) |
+                 (static_cast<std::int64_t>(magic[7] & 0x7Fu) << 14) |
+                 (static_cast<std::int64_t>(magic[8] & 0x7Fu) << 7)  |
+                 static_cast<std::int64_t>(magic[9] & 0x7Fu)) + 10;
+            if (id3Sz > 10 && id3Sz < 16 * 1024 * 1024) {
+                id3Size = static_cast<std::size_t>(id3Sz);
+            }
+        }
 
-        // Detect container / codec from magic bytes first (reliable even on extensionless CDN URLs)
-        if (hasMagic("fLaC")) {
+        const AudioContainerKind ck = detectAudioContainer(magic, hdrLen);
+
+        if (ck == AudioContainerKind::Flac) {
             flac = drflac_open(&flacOnRead, &flacOnSeek, &flacOnTell, &stream, nullptr);
             if (flac && flac->sampleRate > 0 && flac->channels > 0) {
                 kind = CodecKind::Flac;
@@ -1310,7 +1689,11 @@ struct ActiveDecoder {
                 return true;
             }
             if (flac) { drflac_close(flac); flac = nullptr; }
-        } else if (hasMagic("RIFF") && hdrLen >= 12 && std::memcmp(magic + 8, "WAVE", 4) == 0) {
+            errOut = "FLAC 解码器初始化失败";
+            close();
+            return false;
+        }
+        if (ck == AudioContainerKind::Wav) {
             if (drwav_init(&wav, &wavOnRead, &wavOnSeek, &wavOnTell, &stream, nullptr) &&
                 wav.sampleRate > 0 && wav.channels > 0) {
                 kind = CodecKind::Wav;
@@ -1319,47 +1702,112 @@ struct ActiveDecoder {
                 totalSrcFrames = wav.totalPCMFrameCount;
                 return true;
             }
-        } else if (hasMagic("OggS")) {
+            errOut = "WAV 解码器初始化失败";
+            close();
+            return false;
+        }
+        if (ck == AudioContainerKind::OggVorbis) {
+            vorbisIo.reset(&stream);
+            vorbisCb.user = &vorbisIo;
+            vorbisCb.read = &StbVorbisIo::cbRead;
+            vorbisCb.seek = &StbVorbisIo::cbSeek;
+            vorbisCb.tell = &StbVorbisIo::cbTell;
+            vorbisCb.length = stream.totalSize();
             int err = 0;
-            if (!stream.isHttp()) {
-                vorbis = stb_vorbis_open_filename(stream.url().c_str(), &err, nullptr);
-            } else if (stream.totalSize() > 0 && stream.totalSize() <= 1536 * 1024) {
-                vorbisMemBuf.resize(static_cast<std::size_t>(stream.totalSize()));
-                const std::size_t got = stream.read(vorbisMemBuf.data(), vorbisMemBuf.size());
-                vorbisMemBuf.resize(got);
-                vorbis = stb_vorbis_open_memory(vorbisMemBuf.data(), static_cast<int>(vorbisMemBuf.size()), &err, nullptr);
-            }
+            vorbis = stb_vorbis_open_callbacks(&vorbisCb, &err, nullptr);
             if (vorbis) {
                 stb_vorbis_info vi = stb_vorbis_get_info(vorbis);
                 if (vi.sample_rate > 0 && vi.channels > 0) {
                     kind = CodecKind::Ogg;
                     sampleRate = static_cast<int>(vi.sample_rate);
                     channels = vi.channels;
-                    totalSrcFrames = stb_vorbis_stream_length_in_samples(vorbis);
+                    if (stream.totalSize() > 0) {
+                        totalSrcFrames = stb_vorbis_stream_length_in_samples(vorbis);
+                    } else if (fallbackDurSec > 0.5) {
+                        totalSrcFrames = static_cast<std::uint64_t>(fallbackDurSec * sampleRate);
+                    }
                     return true;
                 }
                 stb_vorbis_close(vorbis);
                 vorbis = nullptr;
             }
-        } else if (hdrLen >= 8 && std::memcmp(magic + 4, "ftyp", 4) == 0) {
-            errOut = "后台轻量引擎暂不支持 M4A/AAC（请切换 MP3/FLAC 音质）";
+            errOut = "OGG Vorbis 解码器初始化失败";
+            close();
+            return false;
+        }
+        if (ck == AudioContainerKind::OggOpus) {
+            if (openOggOpus(errOut)) return true;
+            close();
+            return false;
+        }
+        if (ck == AudioContainerKind::M4aAac || ck == AudioContainerKind::M4aAlac ||
+            (hdrLen >= 8 && std::memcmp(magic + 4, "ftyp", 4) == 0)) {
+            if (openMp4(fallbackDurSecArg, errOut)) return true;
+            close();
+            return false;
+        }
+        if (ck == AudioContainerKind::AdtsAac) {
+            stream.seek(static_cast<std::int64_t>(id3Size), SEEK_SET);
+            aacBuf.clear();
+            aacPos = 0;
+            aacInputEof = false;
+            if (!refillAacBuffer(8 * 1024) || aacBuf.empty()) {
+                errOut = "AAC 音频流数据不足";
+                close();
+                return false;
+            }
+            aac = NeAACDecOpen();
+            if (!aac) {
+                errOut = "AAC 解码器内存不足";
+                close();
+                return false;
+            }
+            NeAACDecConfigurationPtr cfg = NeAACDecGetCurrentConfiguration(aac);
+            if (cfg) {
+                cfg->defObjectType = LC;
+                cfg->defSampleRate = 44100;
+                cfg->outputFormat = FAAD_FMT_FLOAT;
+                cfg->downMatrix = 1;
+                NeAACDecSetConfiguration(aac, cfg);
+            }
+            unsigned long sr = 0;
+            unsigned char ch = 0;
+            const long used = NeAACDecInit(aac, aacBuf.data(), static_cast<unsigned long>(aacBuf.size()), &sr, &ch);
+            if (used < 0 || sr == 0 || ch == 0) {
+                errOut = "AAC (ADTS) 头部解析失败";
+                close();
+                return false;
+            }
+            aacPos = static_cast<std::size_t>(used);
+            sampleRate = static_cast<int>(sr);
+            channels = static_cast<int>(ch);
+            kind = CodecKind::Aac;
+            NeAACDecPostSeekReset(aac, 1);
+            const std::int64_t totalBytes = stream.totalSize();
+            if (fallbackDurSec > 0.5) {
+                totalSrcFrames = static_cast<std::uint64_t>(fallbackDurSec * sampleRate);
+            } else if (totalBytes > static_cast<std::int64_t>(id3Size) + 4096 && knownBitrateKbps > 32) {
+                const double estSec = (static_cast<double>(totalBytes - static_cast<std::int64_t>(id3Size)) * 8.0) /
+                                      (static_cast<double>(knownBitrateKbps) * 1000.0);
+                totalSrcFrames = static_cast<std::uint64_t>(estSec * sampleRate);
+            }
+            return true;
+        }
+        if (ck == AudioContainerKind::Aiff) {
+            if (openAiff(errOut)) return true;
+            close();
+            return false;
+        }
+        if (!audioContainerKindIsSupported(ck) && ck != AudioContainerKind::Unknown) {
+            errOut = std::string("暂不支持的音频格式（") + audioContainerKindName(ck) + "）";
             close();
             return false;
         }
 
         // Default / MP3 path (handles ID3v2 tags and raw MPEG frames)
-        knownBitrateKbps = info.bitrateKbps;
-        fallbackDurSec = fallbackDurSecArg;
         mp3AudioStartOffset = 0;
-        if (hdrLen >= 10 && magic[0] == 'I' && magic[1] == 'D' && magic[2] == '3') {
-            const std::int64_t id3Sz =
-                ((static_cast<std::int64_t>(magic[6] & 0x7Fu) << 21) |
-                 (static_cast<std::int64_t>(magic[7] & 0x7Fu) << 14) |
-                 (static_cast<std::int64_t>(magic[8] & 0x7Fu) << 7)  |
-                 static_cast<std::int64_t>(magic[9] & 0x7Fu)) + 10;
-            if (id3Sz > 10 && id3Sz < 16 * 1024 * 1024) {
-                mp3AudioStartOffset = id3Sz;
-            }
+        if (id3Size > 0) {
+            mp3AudioStartOffset = static_cast<std::int64_t>(id3Size);
         }
         mp3Bridge.stream = &stream;
         mp3Bridge.baseOffset = 0;
@@ -1521,11 +1969,31 @@ struct ActiveDecoder {
             ok = (drwav_seek_to_pcm_frame(&wav, targetFrame) == DRWAV_TRUE);
         } else if (kind == CodecKind::Ogg && vorbis) {
             ok = (stb_vorbis_seek(vorbis, static_cast<unsigned int>(targetFrame)) != 0);
+        } else if (kind == CodecKind::Aac) {
+            ok = seekAdtsAac(targetSec);
+            actualFrame = targetFrame;
+        } else if (kind == CodecKind::M4aAac || kind == CodecKind::M4aAlac) {
+            ok = seekMp4(targetFrame);
+            if (ok) {
+                actualFrame = (targetFrame > mp4PendingSkip) ? (targetFrame - mp4PendingSkip) : 0;
+            }
+        } else if (kind == CodecKind::Opus) {
+            ok = seekOggOpus(targetFrame);
+            actualFrame = targetFrame;
+        } else if (kind == CodecKind::Aiff) {
+            const std::int64_t bpf = static_cast<std::int64_t>(channels) * static_cast<std::int64_t>(aiffBytesPerSample);
+            if (bpf > 0 && aiffDataStart > 0) {
+                std::int64_t off = static_cast<std::int64_t>(targetFrame) * bpf;
+                if (aiffDataBytes > 0 && off > aiffDataBytes) off = aiffDataBytes - (aiffDataBytes % bpf);
+                ok = stream.seek(aiffDataStart + off, SEEK_SET);
+            }
         }
         if (ok) {
             decodedSrcFrames = actualFrame;
             srcChunkFrames = 0;
             srcCursor = 0.0;
+            pcmPending.clear();
+            pcmPendingPos = 0;
         }
         return ok;
     }
@@ -1570,8 +2038,862 @@ struct ActiveDecoder {
     }
 
 private:
+    static bool isStreamingCodec(CodecKind k) {
+        return k == CodecKind::Aac || k == CodecKind::M4aAac || k == CodecKind::M4aAlac ||
+               k == CodecKind::Opus || k == CodecKind::Aiff;
+    }
+
+    // ---------------- Ogg Vorbis / Ogg Opus helpers ----------------
+    bool openOggOpus(std::string& errOut) {
+        opusSrc = std::make_unique<StreamDemuxSource>(&stream);
+        opusReader = std::make_unique<BufferedSequentialReader>(opusSrc.get());
+        ogg.reset(opusReader.get());
+        if (stream.tell() != 0 && !stream.seek(0, SEEK_SET)) {
+            errOut = "Ogg Opus 音源定位失败";
+            return false;
+        }
+        std::vector<std::uint8_t> pkt;
+        if (!ogg.nextPacket(pkt)) {
+            errOut = "Ogg Opus 音频流数据为空";
+            return false;
+        }
+        if (pkt.size() < 19 || std::memcmp(pkt.data(), "OpusHead", 8) != 0) {
+            errOut = "Ogg Opus 头部无效";
+            return false;
+        }
+        const int version = pkt[8];
+        const int ch = pkt[9];
+        if (version > 15 || ch <= 0 || ch > 8) {
+            errOut = "Ogg Opus 声道配置不支持";
+            return false;
+        }
+        opusChannels = ch;
+        opusPreSkip = static_cast<int>(rdLE16(pkt.data() + 10));
+        const int mapFamily = pkt[18];
+        int streams = 1, coupled = 1;
+        std::vector<unsigned char> mapping(static_cast<std::size_t>(ch));
+        if (mapFamily == 0) {
+            streams = 1;
+            coupled = (ch == 1) ? 0 : 1;
+            for (int i = 0; i < ch; ++i) mapping[static_cast<std::size_t>(i)] = static_cast<unsigned char>(i);
+        } else if (mapFamily == 1 && pkt.size() >= static_cast<std::size_t>(21 + ch)) {
+            streams = pkt[19];
+            coupled = pkt[20];
+            for (int i = 0; i < ch; ++i) mapping[static_cast<std::size_t>(i)] = pkt[static_cast<std::size_t>(21 + i)];
+        } else {
+            errOut = "Ogg Opus 声道映射不支持";
+            return false;
+        }
+        int opusErr = 0;
+        if (mapFamily == 0 && streams == 1) {
+            opusDec = opus_decoder_create(48000, ch, &opusErr);
+            if (opusErr != OPUS_OK || !opusDec) {
+                errOut = "Opus 解码器初始化失败";
+                return false;
+            }
+        } else {
+            opusMsDec = opus_multistream_decoder_create(48000, ch, streams, coupled, mapping.data(), &opusErr);
+            if (opusErr != OPUS_OK || !opusMsDec) {
+                errOut = "Opus 多声道解码器初始化失败";
+                return false;
+            }
+        }
+        // Read OpusTags packet (optional but standard)
+        if (!ogg.nextPacket(pkt)) {
+            errOut = "Ogg Opus 标签页缺失";
+            return false;
+        }
+        opusFirstAudioOffset = opusReader->currentOffset();
+        eaxtOpusProbeTags(pkt, opusFirstAudioOffset);
+        const std::int64_t totalSize = stream.totalSize();
+        if (totalSize > 0) {
+            std::int64_t lastGranule = scanOggOpusLastGranule(ogg.serial);
+            if (lastGranule > 0) {
+                opusTotalPcmFrames = lastGranule - opusPreSkip;
+                if (opusTotalPcmFrames < 0) opusTotalPcmFrames = 0;
+                totalSrcFrames = static_cast<std::uint64_t>(opusTotalPcmFrames);
+            }
+        }
+        if (totalSrcFrames == 0 && fallbackDurSec > 0.5) {
+            totalSrcFrames = static_cast<std::uint64_t>(fallbackDurSec * 48000.0);
+        }
+        sampleRate = 48000;
+        channels = 2; // engine output always stereo; Opus decoder handles channel count internally
+        opusGranule = 0;
+        opusOutputFloor = 0;
+        opusEof = false;
+        opusNeedResumeSync = false;
+        kind = CodecKind::Opus;
+        return true;
+    }
+
+    // OpusTags is a Vorbis-comment style packet; nothing to extract for playback.
+    void eaxtOpusProbeTags(const std::vector<std::uint8_t>&, std::int64_t&) {}
+
+    std::int64_t scanOggOpusLastGranule(std::uint32_t serial) {
+        const std::int64_t total = stream.totalSize();
+        if (total <= 0) return -1;
+        const std::int64_t win = std::min<std::int64_t>(total, 65536);
+        std::vector<std::uint8_t> buf(static_cast<std::size_t>(win));
+        if (!stream.seek(total - win, SEEK_SET)) return -1;
+        std::size_t got = 0;
+        while (got < buf.size()) {
+            const std::size_t n = stream.read(buf.data() + got, buf.size() - got);
+            if (n == 0) break;
+            got += n;
+        }
+        if (got < 27) return -1;
+        std::int64_t lastG = -1;
+        for (std::size_t i = 0; i + 27 <= got; ++i) {
+            if (buf[i] != 'O' || buf[i + 1] != 'g' || buf[i + 2] != 'g' || buf[i + 3] != 'S') continue;
+            if (buf[i + 4] != 0) continue;
+            if (rdLE32(buf.data() + i + 14) != serial) continue;
+            const int nseg = buf[i + 26];
+            if (i + 27 + static_cast<std::size_t>(nseg) > got) break;
+            const std::int64_t g = static_cast<std::int64_t>(rdLE64(buf.data() + i + 6));
+            if (g >= 0 && g < (static_cast<std::int64_t>(1) << 50)) lastG = std::max(lastG, g);
+        }
+        return lastG;
+    }
+
+    // Probe forward from `from` for a fresh (non-continued) Ogg page of the Opus stream.
+    bool probeOggOpusPage(std::int64_t from, std::int64_t& pageOff, std::int64_t& granule) {
+        const std::int64_t total = stream.totalSize();
+        if (total <= 0) return false;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const std::int64_t base = from + static_cast<std::int64_t>(attempt) * 65536;
+            if (base >= total - 27) return false;
+            const std::int64_t win = std::min<std::int64_t>(65536, total - base);
+            std::vector<std::uint8_t> buf(static_cast<std::size_t>(win));
+            if (!stream.seek(base, SEEK_SET)) return false;
+            std::size_t got = 0;
+            while (got < buf.size()) {
+                const std::size_t n = stream.read(buf.data() + got, buf.size() - got);
+                if (n == 0) break;
+                got += n;
+            }
+            if (got < 27) return false;
+            for (std::size_t i = 0; i + 27 <= got; ++i) {
+                if (buf[i] != 'O' || buf[i + 1] != 'g' || buf[i + 2] != 'g' || buf[i + 3] != 'S') continue;
+                if (buf[i + 4] != 0) continue;
+                if ((buf[i + 5] & 0x01) != 0) continue; // must start a fresh packet
+                if (rdLE32(buf.data() + i + 14) != ogg.serial) continue;
+                const int nseg = buf[i + 26];
+                if (i + 27 + static_cast<std::size_t>(nseg) > got) continue;
+                const std::int64_t g = static_cast<std::int64_t>(rdLE64(buf.data() + i + 6));
+                if (g < 0) continue;
+                pageOff = base + static_cast<std::int64_t>(i);
+                granule = g;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool seekOggOpus(std::uint64_t targetFrame) {
+        if (!ogg.r || !opusReader) return false;
+        const std::int64_t targetGranule = static_cast<std::int64_t>(targetFrame) + opusPreSkip;
+        const std::int64_t size = stream.totalSize();
+        std::int64_t bestOff = opusFirstAudioOffset;
+        if (size > 0 && opusFirstAudioOffset < size) {
+            std::int64_t lo = opusFirstAudioOffset;
+            std::int64_t hi = size;
+            int iter = 0;
+            while (hi - lo > 32768 && iter++ < 40) {
+                const std::int64_t mid = lo + (hi - lo) / 2;
+                std::int64_t off = -1, g = -1;
+                if (!probeOggOpusPage(mid, off, g)) {
+                    hi = mid;
+                    continue;
+                }
+                if (g <= targetGranule) {
+                    bestOff = off;
+                    lo = off + 1;
+                } else {
+                    hi = off;
+                }
+            }
+        }
+        ogg.seekAbsolute(bestOff);
+        if (opusDec) opus_decoder_ctl(opusDec, OPUS_RESET_STATE);
+        if (opusMsDec) opus_multistream_decoder_ctl(opusMsDec, OPUS_RESET_STATE);
+        opusOutputFloor = static_cast<std::int64_t>(targetFrame);
+        opusEof = false;
+        opusNeedResumeSync = true;
+        opusResumePackets.clear();
+        return true;
+    }
+
+    bool decodeOpusPacket(const std::vector<std::uint8_t>& pkt) {
+        if (!opusDec && !opusMsDec) return false;
+        if (pkt.empty()) return false;
+        constexpr int kMaxFrames = 5760;
+        const int ch = std::max(1, opusChannels);
+        opusDecodeBuf.resize(static_cast<std::size_t>(kMaxFrames) * static_cast<std::size_t>(ch));
+        int n = 0;
+        if (opusMsDec) {
+            n = opus_multistream_decode_float(opusMsDec, pkt.data(), static_cast<opus_int32>(pkt.size()),
+                                              opusDecodeBuf.data(), kMaxFrames, 0);
+        } else {
+            n = opus_decode_float(opusDec, pkt.data(), static_cast<opus_int32>(pkt.size()),
+                                  opusDecodeBuf.data(), kMaxFrames, 0);
+        }
+        if (n <= 0) return false;
+        const std::int64_t base = opusGranule;
+        const std::int64_t endG = base + n;
+        std::int64_t first = std::max<std::int64_t>(base, static_cast<std::int64_t>(opusPreSkip) + opusOutputFloor);
+        if (first < 0) first = 0;
+        std::int64_t last = endG;
+        if (opusTotalPcmFrames >= 0) {
+            const std::int64_t limitG = opusTotalPcmFrames + opusPreSkip;
+            if (last > limitG) last = limitG;
+        }
+        bool produced = false;
+        if (last > first) {
+            const std::size_t startFrame = static_cast<std::size_t>(first - base);
+            const std::size_t count = static_cast<std::size_t>(last - first);
+            appendInterleavedToPending(opusDecodeBuf.data() + startFrame * static_cast<std::size_t>(ch), ch, count);
+            produced = true;
+        }
+        opusGranule = endG;
+        if (opusTotalPcmFrames >= 0 && opusGranule >= opusTotalPcmFrames + opusPreSkip) opusEof = true;
+        return produced;
+    }
+
+    bool decodeNextOggOpus() {
+        if (opusEof) return false;
+        for (;;) {
+            std::vector<std::uint8_t> pkt;
+            if (!ogg.nextPacket(pkt)) return false;
+            if (pkt.empty()) continue;
+            if (opusNeedResumeSync) {
+                opusResumePackets.push_back(std::move(pkt));
+                std::int64_t sum = 0;
+                for (const auto& p : opusResumePackets) {
+                    const int nb = opus_packet_get_nb_samples(p.data(), static_cast<opus_int32>(p.size()), 48000);
+                    if (nb > 0) sum += nb;
+                }
+                if (ogg.lastPacketAtPageEnd && ogg.lastPacketPageGranule >= 0) {
+                    opusGranule = ogg.lastPacketPageGranule - sum;
+                    if (opusGranule < 0) opusGranule = 0;
+                    opusNeedResumeSync = false;
+                    bool any = false;
+                    for (const auto& p : opusResumePackets) {
+                        if (opusEof) break;
+                        any |= decodeOpusPacket(p);
+                    }
+                    opusResumePackets.clear();
+                    if (any) return true;
+                }
+                continue;
+            }
+            if (decodeOpusPacket(pkt)) return true;
+            if (opusEof) return false;
+        }
+    }
+
+    // ---------------- MP4 / M4A (AAC & ALAC) helper ----------------
+    std::uint64_t mp4SamplePcmStart(std::uint32_t i) const {
+        if (mp4Track < 0) return 0;
+        const MP4D_track_t& tr = mp4.track[mp4Track];
+        if (tr.timestamp && i < tr.timestamp_count && tr.timescale > 0 && sampleRate > 0) {
+            return (static_cast<std::uint64_t>(tr.timestamp[i]) * static_cast<std::uint64_t>(sampleRate)) / tr.timescale;
+        }
+        if (mp4SampleCount > 0 && totalSrcFrames > 0) {
+            return (static_cast<std::uint64_t>(i) * totalSrcFrames) / mp4SampleCount;
+        }
+        const std::uint64_t per = (kind == CodecKind::M4aAlac && alacFrameLength > 0)
+            ? static_cast<std::uint64_t>(alacFrameLength)
+            : static_cast<std::uint64_t>(1024);
+        return static_cast<std::uint64_t>(i) * per;
+    }
+
+    std::uint32_t mp4FindSample(std::uint64_t targetFrame) const {
+        std::uint32_t lo = 0, hi = mp4SampleCount;
+        while (lo < hi) {
+            const std::uint32_t mid = lo + (hi - lo) / 2;
+            if (mp4SamplePcmStart(mid) <= targetFrame) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo == 0 ? 0 : lo - 1;
+    }
+
+    bool seekMp4(std::uint64_t targetFrame) {
+        if (!mp4Open || mp4Track < 0 || mp4SampleCount == 0) return false;
+        const std::uint32_t idx = mp4FindSample(targetFrame);
+        const std::uint64_t startFrame = mp4SamplePcmStart(idx);
+        mp4NextSample = idx;
+        mp4PendingSkip = (targetFrame > startFrame) ? (targetFrame - startFrame) : 0;
+        if (kind == CodecKind::M4aAac && aac) {
+            NeAACDecPostSeekReset(aac, -1);
+        }
+        return true;
+    }
+
+    bool openMp4(double fallbackDur, std::string& errOut) {
+        std::memset(&mp4, 0, sizeof(mp4));
+        std::int64_t fileSize = stream.totalSize();
+        if (fileSize <= 0) fileSize = static_cast<std::int64_t>(1) << 60;
+        if (stream.tell() != 0 && !stream.seek(0, SEEK_SET)) {
+            errOut = "M4A/MP4 音源定位失败";
+            return false;
+        }
+        if (!MP4D_open(&mp4, &mp4OnRead, &stream, fileSize)) {
+            errOut = "M4A/MP4 封装解析失败";
+            return false;
+        }
+        mp4Open = true;
+        mp4Track = -1;
+        for (unsigned i = 0; i < mp4.track_count; ++i) {
+            const auto& tr = mp4.track[i];
+            if (tr.sample_entry == static_cast<unsigned>(BOX_alac) || tr.sample_entry == static_cast<unsigned>(BOX_mp4a)) {
+                mp4Track = static_cast<int>(i);
+                break;
+            }
+        }
+        if (mp4Track < 0) {
+            for (unsigned i = 0; i < mp4.track_count; ++i) {
+                if (mp4.track[i].handler_type == MP4D_HANDLER_TYPE_SOUN) {
+                    mp4Track = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        if (mp4Track < 0) {
+            errOut = "M4A 中未找到音频轨";
+            return false;
+        }
+        MP4D_track_t& tr = mp4.track[mp4Track];
+        mp4SampleCount = tr.sample_count;
+        if (mp4SampleCount == 0) {
+            errOut = "M4A 音频轨为空";
+            return false;
+        }
+        mp4NextSample = 0;
+        mp4PendingSkip = 0;
+        const bool isAlac = (tr.sample_entry == static_cast<unsigned>(BOX_alac)) ||
+                            (tr.sample_entry != static_cast<unsigned>(BOX_mp4a) && tr.dsi && tr.dsi_bytes == 24);
+        if (isAlac) {
+            if (!tr.dsi || tr.dsi_bytes < 24) {
+                errOut = "ALAC 解码配置缺失";
+                return false;
+            }
+            alac = std::make_unique<ALACDecoder>();
+            if (alac->Init(tr.dsi, tr.dsi_bytes) != 0) {
+                errOut = "ALAC 解码器初始化失败";
+                return false;
+            }
+            alacBitDepth = alac->mConfig.bitDepth;
+            alacFrameLength = alac->mConfig.frameLength > 0 ? alac->mConfig.frameLength : 4096;
+            sampleRate = static_cast<int>(alac->mConfig.sampleRate);
+            channels = std::max(1, static_cast<int>(alac->mConfig.numChannels));
+            if (sampleRate <= 0) {
+                errOut = "ALAC 采样率无效";
+                return false;
+            }
+            kind = CodecKind::M4aAlac;
+        } else {
+            if (!tr.dsi || tr.dsi_bytes < 2) {
+                errOut = "M4A AAC 解码配置缺失";
+                return false;
+            }
+            aac = NeAACDecOpen();
+            if (!aac) {
+                errOut = "AAC 解码器内存不足";
+                return false;
+            }
+            NeAACDecConfigurationPtr cfg = NeAACDecGetCurrentConfiguration(aac);
+            if (cfg) {
+                cfg->defObjectType = LC;
+                cfg->defSampleRate = 44100;
+                cfg->outputFormat = FAAD_FMT_FLOAT;
+                cfg->downMatrix = 1;
+                NeAACDecSetConfiguration(aac, cfg);
+            }
+            unsigned long sr = 0;
+            unsigned char ch = 0;
+            if (NeAACDecInit2(aac, tr.dsi, tr.dsi_bytes, &sr, &ch) != 0 || sr == 0 || ch == 0) {
+                errOut = "AAC 解码器初始化失败（AudioSpecificConfig 无效）";
+                return false;
+            }
+            sampleRate = static_cast<int>(sr);
+            channels = static_cast<int>(ch);
+            kind = CodecKind::M4aAac;
+        }
+        std::uint64_t dur = (static_cast<std::uint64_t>(tr.duration_hi) << 32) | tr.duration_lo;
+        if (tr.timescale > 0 && dur > 0 && sampleRate > 0) {
+            totalSrcFrames = static_cast<std::uint64_t>(
+                (static_cast<double>(dur) / static_cast<double>(tr.timescale)) * static_cast<double>(sampleRate) + 0.5);
+        } else if (fallbackDur > 0.5 && sampleRate > 0) {
+            totalSrcFrames = static_cast<std::uint64_t>(fallbackDur * sampleRate);
+        }
+        return true;
+    }
+
+    bool decodeAlacSample(std::uint8_t* data, std::size_t len) {
+        if (!alac) return false;
+        BitBuffer bb;
+        BitBufferInit(&bb, data, static_cast<uint32_t>(len));
+        const std::uint32_t frameLen = alacFrameLength > 0 ? alacFrameLength : 4096;
+        const int ch = std::max(1, channels);
+        const std::size_t bytesPerSample = (alacBitDepth <= 16) ? 2 : (alacBitDepth <= 24 ? 3 : 4);
+        const std::size_t need = static_cast<std::size_t>(frameLen) * static_cast<std::size_t>(ch) * bytesPerSample;
+        if (alacOutBuf.size() < need) alacOutBuf.resize(need);
+        uint32_t outSamples = 0;
+        const int32_t st = alac->Decode(&bb, alacOutBuf.data(), frameLen, static_cast<uint32_t>(ch), &outSamples);
+        if (st != 0 || outSamples == 0) return true;
+        const std::size_t n = std::min<std::size_t>(outSamples, frameLen);
+        std::size_t skip = 0;
+        if (mp4PendingSkip > 0) {
+            skip = static_cast<std::size_t>(std::min<std::uint64_t>(mp4PendingSkip, n));
+            mp4PendingSkip -= skip;
+        }
+        const std::size_t outFrames = n - skip;
+        if (outFrames == 0) return true;
+        if (alacBitDepth <= 16) {
+            const auto* p = reinterpret_cast<const int16_t*>(alacOutBuf.data());
+            for (std::size_t i = 0; i < outFrames; ++i) {
+                const std::int16_t* f = p + (skip + i) * static_cast<std::size_t>(ch);
+                const float l = static_cast<float>(f[0]) / 32768.0f;
+                const float r = (ch >= 2) ? static_cast<float>(f[1]) / 32768.0f : l;
+                pcmPending.push_back(l);
+                pcmPending.push_back(r);
+            }
+        } else if (alacBitDepth <= 24) {
+            const std::uint8_t* base = alacOutBuf.data();
+            for (std::size_t i = 0; i < outFrames; ++i) {
+                const std::uint8_t* f = base + (skip + i) * static_cast<std::size_t>(ch) * 3;
+                const std::uint32_t u0 = static_cast<std::uint32_t>(f[0]) | (static_cast<std::uint32_t>(f[1]) << 8) | (static_cast<std::uint32_t>(f[2]) << 16);
+                const std::int32_t s0 = static_cast<std::int32_t>(u0 << 8) >> 8;
+                const float l = static_cast<float>(s0) / 8388608.0f;
+                float r = l;
+                if (ch >= 2) {
+                    const std::uint32_t u1 = static_cast<std::uint32_t>(f[3]) | (static_cast<std::uint32_t>(f[4]) << 8) | (static_cast<std::uint32_t>(f[5]) << 16);
+                    const std::int32_t s1 = static_cast<std::int32_t>(u1 << 8) >> 8;
+                    r = static_cast<float>(s1) / 8388608.0f;
+                }
+                pcmPending.push_back(l);
+                pcmPending.push_back(r);
+            }
+        } else {
+            const auto* p = reinterpret_cast<const int32_t*>(alacOutBuf.data());
+            for (std::size_t i = 0; i < outFrames; ++i) {
+                const std::int32_t* f = p + (skip + i) * static_cast<std::size_t>(ch);
+                const float l = static_cast<float>(static_cast<double>(f[0]) / 2147483648.0);
+                const float r = (ch >= 2) ? static_cast<float>(static_cast<double>(f[1]) / 2147483648.0) : l;
+                pcmPending.push_back(l);
+                pcmPending.push_back(r);
+            }
+        }
+        return true;
+    }
+
+    bool decodeM4aAacSample(std::uint8_t* data, std::size_t len) {
+        if (!aac) return false;
+        NeAACDecFrameInfo info{};
+        void* pcm = NeAACDecDecode(aac, &info, data, static_cast<unsigned long>(len));
+        if (info.error > 0) {
+            ++aacErrorCount;
+            return aacErrorCount < 128;
+        }
+        aacErrorCount = 0;
+        if (!pcm || info.samples == 0) return true;
+        const int ch = static_cast<int>(info.channels);
+        if (ch <= 0) return true;
+        const std::size_t total = static_cast<std::size_t>(info.samples);
+        const std::size_t frames = total / static_cast<std::size_t>(ch);
+        if (frames == 0) return true;
+        const float* f = static_cast<const float*>(pcm);
+        std::size_t skip = 0;
+        if (mp4PendingSkip > 0) {
+            skip = static_cast<std::size_t>(std::min<std::uint64_t>(mp4PendingSkip, frames));
+            mp4PendingSkip -= skip;
+        }
+        if (skip < frames) appendInterleavedToPending(f + skip * static_cast<std::size_t>(ch), ch, frames - skip);
+        if (info.samplerate > 0 && static_cast<int>(info.samplerate) != sampleRate) {
+            sampleRate = static_cast<int>(info.samplerate);
+        }
+        return true;
+    }
+
+    bool decodeNextMp4() {
+        if (!mp4Open || mp4Track < 0 || mp4NextSample >= mp4SampleCount) return false;
+        unsigned frameBytes = 0, dts = 0, pts = 0, duration = 0;
+        int isSync = 0;
+        const auto off = MP4D_frame_offset(&mp4, static_cast<unsigned>(mp4Track), mp4NextSample,
+                                           &frameBytes, &dts, &pts, &duration, &isSync);
+        ++mp4NextSample;
+        if (frameBytes == 0 || frameBytes > 8u * 1024u * 1024u) return true;
+        mp4FrameBuf.resize(frameBytes);
+        if (stream.tell() != static_cast<std::int64_t>(off) && !stream.seek(static_cast<std::int64_t>(off), SEEK_SET)) return false;
+        std::size_t got = 0;
+        while (got < frameBytes) {
+            const std::size_t n = stream.read(mp4FrameBuf.data() + got, frameBytes - got);
+            if (n == 0) break;
+            got += n;
+        }
+        if (got < frameBytes) return false;
+        if (kind == CodecKind::M4aAlac) return decodeAlacSample(mp4FrameBuf.data(), frameBytes);
+        return decodeM4aAacSample(mp4FrameBuf.data(), frameBytes);
+    }
+
+    // ---------------- AAC ADTS helpers ----------------
+    bool refillAacBuffer(std::size_t want) {
+        if (aacPos > 0) {
+            const std::size_t rem = aacBuf.size() - aacPos;
+            if (rem > 0) std::memmove(aacBuf.data(), aacBuf.data() + aacPos, rem);
+            aacBuf.resize(rem);
+            aacPos = 0;
+        }
+        while (aacBuf.size() < want && !aacInputEof) {
+            const std::size_t old = aacBuf.size();
+            constexpr std::size_t kStep = 16 * 1024;
+            aacBuf.resize(old + kStep);
+            const std::size_t got = stream.read(aacBuf.data() + old, kStep);
+            aacBuf.resize(old + got);
+            if (got == 0) {
+                aacInputEof = true;
+                break;
+            }
+        }
+        return aacBuf.size() > aacPos;
+    }
+
+    bool decodeNextAdtsAac() {
+        if (!aac) return false;
+        refillAacBuffer(8 * 1024);
+        if (aacBuf.size() <= aacPos) return false;
+        unsigned char* ptr = aacBuf.data() + aacPos;
+        const unsigned long avail = static_cast<unsigned long>(aacBuf.size() - aacPos);
+        NeAACDecFrameInfo info{};
+        void* pcm = NeAACDecDecode(aac, &info, ptr, avail);
+        std::size_t consumed = static_cast<std::size_t>(info.bytesconsumed);
+        if (info.error > 0) {
+            ++aacErrorCount;
+            if (aacErrorCount > 256) return false;
+            if (consumed == 0) consumed = 1;
+            if (consumed > avail) consumed = avail;
+            aacPos += consumed;
+            return true;
+        }
+        aacErrorCount = 0;
+        if (consumed == 0) consumed = 1;
+        if (consumed > avail) consumed = avail;
+        aacPos += consumed;
+        if (!pcm || info.samples == 0) return true;
+        const int ch = static_cast<int>(info.channels);
+        if (ch <= 0) return true;
+        const std::size_t frames = static_cast<std::size_t>(info.samples) / static_cast<std::size_t>(ch);
+        if (frames > 0) {
+            if (info.samplerate > 0 && static_cast<int>(info.samplerate) != sampleRate) {
+                sampleRate = static_cast<int>(info.samplerate);
+            }
+            appendInterleavedToPending(static_cast<const float*>(pcm), ch, frames);
+        }
+        return true;
+    }
+
+    bool seekAdtsAac(double targetSec) {
+        if (!aac) return false;
+        const std::int64_t totalBytes = stream.totalSize();
+        std::int64_t est = 0;
+        if (totalBytes > 0) {
+            const double totalDur = durationSec(fallbackDurSec);
+            if (totalDur > 1.0) {
+                est = static_cast<std::int64_t>(std::clamp(targetSec / totalDur, 0.0, 0.99) * static_cast<double>(totalBytes));
+            } else if (knownBitrateKbps > 32) {
+                est = static_cast<std::int64_t>(targetSec * static_cast<double>(knownBitrateKbps) * 125.0);
+                if (est > totalBytes - 16384) est = std::max<std::int64_t>(0, totalBytes - 16384);
+            }
+        }
+        if (targetSec <= 0.1) est = 0;
+        auto tryAt = [&](std::int64_t byteOff) -> bool {
+            if (!stream.seek(byteOff, SEEK_SET)) return false;
+            std::vector<std::uint8_t> probe(8 * 1024);
+            std::size_t got = 0;
+            while (got < probe.size()) {
+                const std::size_t n = stream.read(probe.data() + got, probe.size() - got);
+                if (n == 0) break;
+                got += n;
+            }
+            std::size_t found = static_cast<std::size_t>(-1);
+            for (std::size_t i = 0; i + 7 <= got; ++i) {
+                if (probe[i] != 0xFF || (probe[i + 1] & 0xF6) != 0xF0) continue;
+                const unsigned sfIdx = (probe[i + 2] >> 2) & 0x0F;
+                const unsigned chanCfg = ((probe[i + 2] & 0x01) << 2) | ((probe[i + 3] >> 6) & 0x03);
+                if (sfIdx > 12 || chanCfg == 0 || chanCfg > 7) continue;
+                const std::size_t frameLen = ((static_cast<std::size_t>(probe[i + 3] & 0x03)) << 11) |
+                                             (static_cast<std::size_t>(probe[i + 4]) << 3) |
+                                             ((probe[i + 5] >> 5) & 0x07);
+                if (frameLen < 7) continue;
+                if (i + frameLen + 2 <= got) {
+                    if (probe[i + frameLen] != 0xFF || (probe[i + frameLen + 1] & 0xF6) != 0xF0) continue;
+                }
+                found = i;
+                break;
+            }
+            if (found == static_cast<std::size_t>(-1)) return false;
+            if (!stream.seek(byteOff + static_cast<std::int64_t>(found), SEEK_SET)) return false;
+            aacBuf.clear();
+            aacPos = 0;
+            aacInputEof = false;
+            aacErrorCount = 0;
+            NeAACDecPostSeekReset(aac, -1);
+            return true;
+        };
+        if (tryAt(est)) return true;
+        if (est > 0 && tryAt(std::max<std::int64_t>(0, est - 32768))) return true;
+        if (est > 0 && tryAt(0)) return false; // restarted from beginning; caller sees position snap back
+        return false;
+    }
+
+    // ---------------- AIFF helper ----------------
+    bool openAiff(std::string& errOut) {
+        if (stream.tell() != 0 && !stream.seek(0, SEEK_SET)) {
+            errOut = "AIFF 音源定位失败";
+            return false;
+        }
+        std::uint8_t form[12];
+        if (!readStreamExact(form, 12)) {
+            errOut = "AIFF 头部读取失败";
+            return false;
+        }
+        if (std::memcmp(form, "FORM", 4) != 0 || (std::memcmp(form + 8, "AIFF", 4) != 0 && std::memcmp(form + 8, "AIFC", 4) != 0)) {
+            errOut = "AIFF 头部无效";
+            return false;
+        }
+        const bool aifc = (std::memcmp(form + 8, "AIFC", 4) == 0);
+        std::uint32_t commChannels = 0;
+        std::uint32_t commFrames = 0;
+        std::uint32_t commBits = 0;
+        double commRate = 0.0;
+        bool haveComm = false;
+        std::int64_t dataStart = 0;
+        std::int64_t dataBytes = 0;
+        for (int guard = 0; guard < 64; ++guard) {
+            const std::int64_t chunkPos = stream.tell();
+            std::uint8_t ch[8];
+            if (!readStreamExact(ch, 8)) break;
+            const std::uint32_t csz = rdBE32(ch + 4);
+            if (std::memcmp(ch, "COMM", 4) == 0 && csz >= 18) {
+                std::vector<std::uint8_t> buf(std::min<std::uint32_t>(csz, 64), 0);
+                if (!readStreamExact(buf.data(), buf.size())) break;
+                commChannels = rdBE16(buf.data());
+                commFrames = rdBE32(buf.data() + 2);
+                commBits = rdBE16(buf.data() + 6);
+                const std::uint16_t exp = static_cast<std::uint16_t>(((buf[8] & 0x7F) << 8) | buf[9]);
+                const std::uint64_t mant = rdBE64(buf.data() + 10);
+                if (exp == 0 && mant == 0) commRate = 0.0;
+                else commRate = std::ldexp(static_cast<double>(mant), static_cast<int>(exp) - 16383 - 63);
+                if (aifc && csz >= 22 && buf.size() >= 22) {
+                    const std::uint8_t* comp = buf.data() + 18;
+                    if (std::memcmp(comp, "sowt", 4) == 0) {
+                        aiffBigEndian = false;
+                    } else if (std::memcmp(comp, "NONE", 4) == 0 || std::memcmp(comp, "twos", 4) == 0) {
+                        aiffBigEndian = true;
+                    } else if (std::memcmp(comp, "fl32", 4) == 0 || std::memcmp(comp, "FL32", 4) == 0) {
+                        aiffFloatBytes = 4;
+                        aiffBigEndian = true;
+                    } else if (std::memcmp(comp, "fl64", 4) == 0 || std::memcmp(comp, "FL64", 4) == 0) {
+                        aiffFloatBytes = 8;
+                        aiffBigEndian = true;
+                    } else if (std::memcmp(comp, "in24", 4) == 0) {
+                        commBits = 24;
+                        aiffBigEndian = true;
+                    } else if (std::memcmp(comp, "in32", 4) == 0) {
+                        commBits = 32;
+                        aiffBigEndian = true;
+                    } else {
+                        errOut = "不支持的 AIFF 压缩编码";
+                        return false;
+                    }
+                }
+                haveComm = true;
+            } else if (std::memcmp(ch, "SSND", 4) == 0 && csz >= 8) {
+                std::uint8_t ss[8];
+                if (!readStreamExact(ss, 8)) break;
+                const std::uint32_t off = rdBE32(ss);
+                dataStart = chunkPos + 8 + 8 + static_cast<std::int64_t>(off);
+                dataBytes = static_cast<std::int64_t>(csz) - 8 - static_cast<std::int64_t>(off);
+                if (dataBytes < 0) dataBytes = 0;
+                break;
+            }
+            if (csz > 0x7FFFFFFFu) break;
+            const std::int64_t nextPos = chunkPos + 8 + static_cast<std::int64_t>(csz) + static_cast<std::int64_t>(csz & 1u);
+            if (!stream.seek(nextPos, SEEK_SET)) break;
+        }
+        if (!haveComm || !commChannels || commChannels > 8 || commBits == 0 || commBits > 64 || commRate <= 0.0 || dataStart <= 0) {
+            errOut = "AIFF 头信息不完整";
+            return false;
+        }
+        if (!aifc) aiffBigEndian = true;
+        aiffBytesPerSample = aiffFloatBytes > 0 ? aiffFloatBytes : static_cast<int>((commBits + 7) / 8);
+        if (!aiffFloatBytes && aiffBytesPerSample != 1 && aiffBytesPerSample != 2 && aiffBytesPerSample != 3 && aiffBytesPerSample != 4) {
+            errOut = "不支持的 AIFF 位深";
+            return false;
+        }
+        aiffDataStart = dataStart;
+        aiffDataBytes = dataBytes;
+        sampleRate = static_cast<int>(commRate + 0.5);
+        channels = static_cast<int>(commChannels);
+        if (commFrames == 0 && dataBytes > 0) {
+            const std::int64_t bpf = static_cast<std::int64_t>(channels) * static_cast<std::int64_t>(aiffBytesPerSample);
+            commFrames = static_cast<std::uint32_t>(bpf > 0 ? dataBytes / bpf : 0);
+        }
+        aiffTotalFrames = commFrames;
+        totalSrcFrames = commFrames;
+        if (sampleRate <= 0) {
+            errOut = "AIFF 采样率无效";
+            return false;
+        }
+        kind = CodecKind::Aiff;
+        if (!stream.seek(aiffDataStart, SEEK_SET)) {
+            errOut = "AIFF 音频数据定位失败";
+            return false;
+        }
+        return true;
+    }
+
+    bool readStreamExact(std::uint8_t* dst, std::size_t n) {
+        std::size_t got = 0;
+        while (got < n) {
+            const std::size_t r = stream.read(dst + got, n - got);
+            if (r == 0) return false;
+            got += r;
+        }
+        return true;
+    }
+
+    bool decodeNextAiff() {
+        if (channels <= 0 || aiffBytesPerSample <= 0) return false;
+        const std::size_t bpf = static_cast<std::size_t>(channels) * static_cast<std::size_t>(aiffBytesPerSample);
+        constexpr std::size_t kFrames = 1024;
+        const std::size_t want = kFrames * bpf;
+        if (aiffRawBuf.size() != want) aiffRawBuf.resize(want);
+        std::size_t got = 0;
+        while (got < want) {
+            const std::size_t n = stream.read(aiffRawBuf.data() + got, want - got);
+            if (n == 0) break;
+            got += n;
+        }
+        const std::size_t frames = got / bpf;
+        if (frames == 0) return false;
+        const int ch = channels;
+        const std::size_t bps = static_cast<std::size_t>(aiffBytesPerSample);
+        const std::uint8_t* raw = aiffRawBuf.data();
+        for (std::size_t i = 0; i < frames; ++i) {
+            float l = 0.0f, r = 0.0f;
+            for (int c = 0; c < ch; ++c) {
+                const std::uint8_t* p = raw + (i * static_cast<std::size_t>(ch) + static_cast<std::size_t>(c)) * bps;
+                float v = 0.0f;
+                if (aiffFloatBytes == 4) {
+                    const std::uint32_t u = rdBE32(p);
+                    float f = 0.0f;
+                    std::memcpy(&f, &u, 4);
+                    v = f;
+                } else if (aiffFloatBytes == 8) {
+                    const std::uint64_t u = rdBE64(p);
+                    double d = 0.0;
+                    std::memcpy(&d, &u, 8);
+                    v = static_cast<float>(d);
+                } else if (bps == 1) {
+                    v = static_cast<float>(static_cast<int8_t>(p[0])) / 128.0f;
+                } else if (bps == 2) {
+                    const std::uint16_t u = aiffBigEndian ? rdBE16(p) : rdLE16(p);
+                    v = static_cast<float>(static_cast<int16_t>(u)) / 32768.0f;
+                } else if (bps == 3) {
+                    const std::uint32_t u = aiffBigEndian
+                        ? ((static_cast<std::uint32_t>(p[0]) << 16) | (static_cast<std::uint32_t>(p[1]) << 8) | static_cast<std::uint32_t>(p[2]))
+                        : (static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) | (static_cast<std::uint32_t>(p[2]) << 16));
+                    const std::int32_t s = static_cast<std::int32_t>(u << 8) >> 8;
+                    v = static_cast<float>(s) / 8388608.0f;
+                } else if (bps == 4) {
+                    const std::uint32_t u = aiffBigEndian ? rdBE32(p) : rdLE32(p);
+                    v = static_cast<float>(static_cast<double>(static_cast<std::int32_t>(u)) / 2147483648.0);
+                }
+                if (c == 0) l = v;
+                else if (c == 1) r = v;
+            }
+            if (ch == 1) r = l;
+            pcmPending.push_back(l);
+            pcmPending.push_back(r);
+        }
+        return true;
+    }
+
+    // ---------------- Pending PCM queue (streaming decoders) ----------------
+    void appendInterleavedToPending(const float* data, int nch, std::size_t frames) {
+        if (!data || frames == 0 || nch <= 0) return;
+        if (pcmPendingPos > 0) {
+            if (pcmPendingPos >= pcmPending.size()) {
+                pcmPending.clear();
+                pcmPendingPos = 0;
+            } else {
+                pcmPending.erase(pcmPending.begin(), pcmPending.begin() + static_cast<std::ptrdiff_t>(pcmPendingPos));
+                pcmPendingPos = 0;
+            }
+        }
+        if (nch == 1) {
+            pcmPending.reserve(pcmPending.size() + frames * 2);
+            for (std::size_t i = 0; i < frames; ++i) {
+                const float v = data[i];
+                pcmPending.push_back(v);
+                pcmPending.push_back(v);
+            }
+        } else if (nch == 2) {
+            pcmPending.insert(pcmPending.end(), data, data + frames * 2);
+        } else {
+            pcmPending.reserve(pcmPending.size() + frames * 2);
+            for (std::size_t i = 0; i < frames; ++i) {
+                const float* f = data + i * static_cast<std::size_t>(nch);
+                pcmPending.push_back(f[0]);
+                pcmPending.push_back(f[1]);
+            }
+        }
+    }
+
+    std::size_t drainPendingPcm(float* out, std::size_t frames) {
+        const std::size_t availFrames = (pcmPending.size() - pcmPendingPos) / 2;
+        const std::size_t take = std::min(frames, availFrames);
+        if (take == 0) return 0;
+        std::memcpy(out, pcmPending.data() + pcmPendingPos, take * 2 * sizeof(float));
+        pcmPendingPos += take * 2;
+        if (pcmPendingPos >= pcmPending.size()) {
+            pcmPending.clear();
+            pcmPendingPos = 0;
+        }
+        return take;
+    }
+
+    bool decodeNextUnit() {
+        switch (kind) {
+            case CodecKind::Aac: return decodeNextAdtsAac();
+            case CodecKind::M4aAac:
+            case CodecKind::M4aAlac: return decodeNextMp4();
+            case CodecKind::Opus: return decodeNextOggOpus();
+            case CodecKind::Aiff: return decodeNextAiff();
+            default: return false;
+        }
+    }
+
+    std::size_t decodeNewFormat(float* outStereo, std::size_t frames) {
+        std::size_t got = drainPendingPcm(outStereo, frames);
+        int guard = 0;
+        while (got < frames && guard++ < 4096) {
+            if (stream.aborted()) break;
+            const bool progressed = decodeNextUnit();
+            if (!progressed) break;
+            got += drainPendingPcm(outStereo + got * 2, frames - got);
+        }
+        decodedSrcFrames += got;
+        return got;
+    }
+
     std::size_t decodeRawStereo(float* outStereo, std::size_t frames) {
         if (stream.aborted()) return 0;
+        if (isStreamingCodec(kind)) {
+            return decodeNewFormat(outStereo, frames);
+        }
 
         std::size_t got = 0;
         if (channels == 2) {
@@ -1716,6 +3038,10 @@ void BgAudioEngine::stop() {
 }
 
 void BgAudioEngine::markError(const std::string& errMsg) {
+    markErrorWithKind(errMsg, bgClassifyErrorText(errMsg));
+}
+
+void BgAudioEngine::markErrorWithKind(const std::string& errMsg, BgErrorKind kind) {
     generation_.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lock(cmdMutex_);
@@ -1728,7 +3054,12 @@ void BgAudioEngine::markError(const std::string& errMsg) {
         lastError_ = errMsg;
     }
     paused_.store(false, std::memory_order_release);
-    netState_.store(BgNetState::NetError, std::memory_order_release);
+    // ONLY genuine transport failures are reported as NetError ("网络异常 · 按 A 重试").
+    // Codec/copyright/auth failures use StreamError so the UI shows the real reason.
+    const bool isNet = (kind == BgErrorKind::Network || kind == BgErrorKind::UrlExpired ||
+                        kind == BgErrorKind::Unknown);
+    errorKind_.store(kind, std::memory_order_release);
+    netState_.store(isNet ? BgNetState::NetError : BgNetState::StreamError, std::memory_order_release);
     netSpeedKBps_.store(0, std::memory_order_release);
     state_.store(BgPlayState::Error, std::memory_order_release);
     cmdCv_.notify_all();
@@ -2031,11 +3362,32 @@ void BgAudioEngine::playbackThreadMain() {
                     if (openStartPos > 0.25) {
                         positionSec_.store(openStartPos, std::memory_order_release);
                     }
-                    netState_.store(BgNetState::NetError, std::memory_order_release);
+                    // Classify the failure: only genuine transport failures are "网络异常";
+                    // unsupported codecs / decode failures must NOT look like network problems!
+                    BgErrorKind kind = BgErrorKind::Unknown;
+                    const bool isHttpUrl = (openInfo.url.rfind("http://", 0) == 0 || openInfo.url.rfind("https://", 0) == 0);
+                    if (urlExpired) {
+                        kind = BgErrorKind::UrlExpired;
+                    } else if (err.find("不支持") != std::string::npos || err.find("格式") != std::string::npos) {
+                        kind = BgErrorKind::UnsupportedCodec;
+                    } else if (err.find("解码") != std::string::npos) {
+                        kind = BgErrorKind::DecodeFailed;
+                    } else if (err.find("超时") != std::string::npos || err.find("连接") != std::string::npos ||
+                               err.find("断点") != std::string::npos) {
+                        kind = BgErrorKind::Network;
+                    } else if (!isHttpUrl) {
+                        kind = BgErrorKind::NotFound;
+                    } else {
+                        kind = BgErrorKind::Network;
+                    }
+                    errorKind_.store(kind, std::memory_order_release);
+                    const bool isNet = (kind == BgErrorKind::Network || kind == BgErrorKind::UrlExpired);
+                    netState_.store(isNet ? BgNetState::NetError : BgNetState::StreamError, std::memory_order_release);
                     netSpeedKBps_.store(0, std::memory_order_release);
                     state_.store(BgPlayState::Error, std::memory_order_release);
-                    const bool isHttpUrl = (openInfo.url.rfind("http://", 0) == 0 || openInfo.url.rfind("https://", 0) == 0);
-                    if (isHttpUrl) {
+                    // Only auto-recover network/URL-expiry failures; a decoder/format failure is deterministic,
+                    // auto-retrying it would just loop and produce "网络异常" forever.
+                    if (isHttpUrl && isNet) {
                         std::function<void(double, bool)> rcb;
                         {
                             std::lock_guard<std::mutex> cl(cbMutex_);
@@ -2097,11 +3449,14 @@ void BgAudioEngine::playbackThreadMain() {
             const bool wasHttp = decoder->stream.isHttp();
             const double curPos = positionSec_.load(std::memory_order_acquire);
             const double totalDur = durationSec_.load(std::memory_order_acquire);
-            // NEVER treat a clean Content-Length EOF (e.g. 30s/60s trial or VBR duration drift) as a network crash!
-            const bool prematureHttpEnd = wasHttp && !trueEof && totalDur > 12.0 && curPos > 1.0 && (curPos < totalDur - 4.0);
+            // Only a real transport failure (socket error / expired URL) triggers reconnect.
+            // A clean EOF from the HTTP body is the real end of the audio — even if the track
+            // metadata claims a longer duration (60s VIP preview clips, VBR drift, truncated
+            // CDN files). Treating that as "premature network end" used to loop NetError forever!
+            const bool transportFailed = wasHttp && (hadIoErr || urlExp);
             decoder->close();
             if (!interrupted && !quitting_.load(std::memory_order_acquire)) {
-                if (hadIoErr || urlExp || prematureHttpEnd) {
+                if (transportFailed) {
                     char dbg[160];
                     std::snprintf(dbg, sizeof(dbg), "pos=%.1f/%.1f io=%d exp=%d eof=%d",
                                   curPos, totalDur, hadIoErr ? 1 : 0, urlExp ? 1 : 0, trueEof ? 1 : 0);
@@ -2110,6 +3465,7 @@ void BgAudioEngine::playbackThreadMain() {
                         std::lock_guard<std::mutex> el(errMutex_);
                         lastError_ = urlExp ? "音频直链已过期，正在刷新" : "网络连接中断，尝试断点续播";
                     }
+                    errorKind_.store(urlExp ? BgErrorKind::UrlExpired : BgErrorKind::Network, std::memory_order_release);
                     netState_.store(BgNetState::NetError, std::memory_order_release);
                     netSpeedKBps_.store(0, std::memory_order_release);
                     state_.store(BgPlayState::Error, std::memory_order_release);

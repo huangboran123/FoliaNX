@@ -44,7 +44,9 @@ void LocalMusicSource::setRootDir(const std::string& dir) {
 bool LocalMusicSource::isSupportedAudioExt(const std::string& extLower) {
     return extLower == ".mp3" || extLower == ".flac" || extLower == ".m4a" ||
            extLower == ".aac" || extLower == ".ogg" || extLower == ".opus" ||
-           extLower == ".wav" || extLower == ".alac" || extLower == ".wma";
+           extLower == ".wav" || extLower == ".alac" || extLower == ".wma" ||
+           extLower == ".aiff" || extLower == ".aif" || extLower == ".aifc" ||
+           extLower == ".mp4" || extLower == ".m4b" || extLower == ".oga";
 }
 
 Track LocalMusicSource::probeFile(const std::string& fullPath) {

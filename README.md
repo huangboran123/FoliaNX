@@ -44,7 +44,7 @@ flowchart TB
     subgraph Sys["sysmodule/ 后台系统模块 — folia-sys (exefs.nsp)"]
         SysCtrl["BgController 队列与歌词调度<br/>Title ID: 42000000000F011A · 3 MiB 静态堆"]
         SysNet["SwitchNativeHttpClient<br/>精简 BSD Socket + HOS 系统 ssl"]
-        SysAudio["BgAudioEngine 轻量解码<br/>dr_mp3 / dr_flac / dr_wav / stb_vorbis → audout"]
+        SysAudio["BgAudioEngine 轻量解码<br/>MP3/FLAC/WAV/OGG/AAC/M4A/ALAC/Opus/AIFF → audout"]
         GameMix["游戏音量混音<br/>pmdmnt + aud:a / audout:a 短连接"]
     end
 
@@ -72,7 +72,7 @@ flowchart TB
 2. **后台音频系统模块 `folia-sys` / `exefs.nsp`（`sysmodule/`）**
    - 无头系统进程（`AppletType_None`），运行于 **CPU Core 3**，采用固定 **3.0 MiB 静态堆** 以严格契合 Atmosphère 系统内存池预算，零依赖 FFmpeg / libcurl / Borealis。
    - **轻量网络栈（`SwitchNativeHttpClient`）**：懒初始化精简 BSD Socket（约 400 KiB 传输缓冲）并直接复用 Horizon OS 系统 `ssl` 服务（支持 TLS 1.0–1.3、HTTP/1.1、`chunked`、3xx 重定向与流式回调），进程内零 TLS 内存占用。
-   - **轻量音频引擎（`BgAudioEngine`）**：集成单头文件 `dr_mp3` / `dr_flac` / `dr_wav` / `stb_vorbis`，魔数探测格式；采用 **单连接持续流式异步预读（512 KiB 环形缓冲）** 与 **4×4096 帧 `audout` 硬件缓冲**，音频线程提权至优先级 32 并启用 `-O2` 编译，消除在线与本地播放卡顿。遇到 Navidrome 原始流返回 `m4a/aac/alac/opus` 时，自动切换服务端 320kbps MP3 转码流保证可播性。
+   - **轻量音频引擎（`BgAudioEngine`）**：集成 `dr_mp3` / `dr_flac` / `dr_wav` / `stb_vorbis` / FAAD2 / Apple ALAC / libopus / minimp4 及内置 AIFF 解析，魔数探测格式，覆盖 **MP3 / FLAC / WAV / OGG Vorbis / Opus / AAC(ADTS) / M4A(AAC) / ALAC / AIFF**；网络错误与非网络失败（版权/会员受限、直链失效、不支持的格式等）分开上报，界面给出真实原因而非一律“网络异常”；采用 **单连接持续流式异步预读（512 KiB 环形缓冲）** 与 **4×4096 帧 `audout` 硬件缓冲**，音频线程提权至优先级 32 并启用 `-O2` 编译，消除在线与本地播放卡顿。遇到 Navidrome 原始流返回 `m4a/aac/alac/opus` 时，自动切换服务端 320kbps MP3 转码流保证可播性。
    - **前景游戏音量独立调节**：剥离至独立低优先级工作线程，通过 `pmdmntGetApplicationProcessId` 获取当前前景游戏 PID，采用短连接调用 `aud:a`（HOS ≥ 11.0.0）或 `audout:a`（旧固件）调节游戏主音量，避免影响音频线程或长期独占单客户端音频控制服务。
    - **断点状态持久化**：播放队列（上限 256 首）、音乐/游戏音量与循环模式自动写入 `sdmc:/switch/FoliaNX/bg_state.json`。
 3. **游戏内浮层 `FoliaNX.ovl`（`overlay/`）**
@@ -189,11 +189,11 @@ FoliaNX/
 │   ├── folia-sys.json          # NPDM 权限与系统内存池配置
 │   ├── toolbox.json            # Ultrahand 系统模块管理器元数据
 │   ├── include/folia/sys/      # 后台控制器、轻量解码引擎、HOS 原生 HTTP/TLS 客户端头文件
-│   └── source/                 # CMIF IPC 服务端、dr_libs/stb_vorbis 播放与 aud:a 游戏混音实现
+│   └── source/                 # CMIF IPC 服务端、多格式轻量解码播放与 aud:a 游戏混音实现
 ├── overlay/                    # Tesla / Ultrahand 游戏内浮层 (FoliaNX.ovl)
 ├── resources/shaders/          # OpenGL 3.30 无分支流体背景着色器 (fluid_bg.vert / .frag)
 ├── switch/                     # devkitA64 工具链与 FoliaNX.nro 交叉编译配置
-├── third_party/                # 内置第三方库（nlohmann/json, qrcodegen, dr_libs, stb, libtesla）
+├── third_party/                # 内置第三方库（nlohmann/json, qrcodegen, dr_libs, stb, faad2, alac, opus, minimp4, libtesla）
 ├── art/                        # 应用图标 (256x256 JPEG)
 ├── tools/                      # make_icon.py / package.py (校验打包) / install_to_sd.ps1 (一键装卡)
 ├── HOME-MENU.md                # Switch HOME 主界面桌面图标创建说明
@@ -228,6 +228,10 @@ FoliaNX/
 | **[dr_libs](https://github.com/mackron/dr_libs)** | `dr_mp3` v0.7.5 / `dr_flac` v0.13.5 / `dr_wav` v0.14.7 | Unlicense / MIT-0 | `folia-sys` 后台轻量音频解码 |
 | **[stb](https://github.com/nothings/stb)** | `stb_image` v2.32 / `stb_vorbis` v1.25 / `stb_truetype` | Public Domain / MIT | 封面与二维码解码、后台 OGG 解码、浮层字形光栅化 |
 | **[libtesla](https://github.com/WerWolv/libtesla)** + **[Ultrahand 扩展](https://github.com/ppkantorski/Ultrahand-Overlay)** | `third_party/libtesla/` | GPL-2.0 | `FoliaNX.ovl` 游戏内浮层框架与动态图层切换 |
+| **[FAAD2](https://github.com/knik0/faad2)** | v2.11.4 (`third_party/faad2/`) | GPL-2.0+（非 GPL 用途受限） | `folia-sys` 后台 AAC / M4A / ADTS 解码（含 SBR/PS，浮点模式） |
+| **[Apple ALAC](https://github.com/macosforge/alac)** | `third_party/alac/` | Apache-2.0 | `folia-sys` 后台 ALAC 无损解码 |
+| **[libopus](https://github.com/xiph/opus)** | v1.5.2 (`third_party/opus/`) | BSD-3-Clause | `folia-sys` 后台 Ogg Opus 解码（纯 C 浮点路径，无 intrinsics） |
+| **[minimp4](https://github.com/lieff/minimp4)** | `third_party/minimp4/` | CC0 / Public Domain | `folia-sys` 后台 MP4/M4A 封装解复用（AAC / ALAC 采样定位） |
 
 #### Switch 交叉编译外部依赖与字体
 - **UI 与渲染（仅前台）**：[xfangfang/borealis](https://github.com/xfangfang/borealis)（含 NanoVG、Yoga、fmt、Tweeny、MaterialIcons）、`glfw3`、`EGL`、`Mesa/drm_nouveau`、`freetype`、`harfbuzz`、`fribidi`
@@ -331,7 +335,7 @@ sdmc:/
 
 ## 开源协议、隐私与免责声明
 
-- **开源协议**：本项目基于 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 开源（完整兼容内置 `libtesla` 的 GPL-2.0+、前台链接的 `borealis` / `mbedTLS` Apache-2.0 及 `FFmpeg` 依赖）。
+- **开源协议**：本项目基于 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 开源（完整兼容内置 `libtesla` 的 GPL-2.0+、`FAAD2` 的 GPL-2.0+、后台链接的 `borealis` / `mbedTLS` / `ALAC` Apache-2.0、`libopus` BSD-3-Clause 及 `FFmpeg` 依赖）。
 - **隐私安全**：本项目为纯本地客户端，所有在线音源请求均由 Switch 直接与对应平台官方接口或用户自建 Navidrome 通信，不经任何第三方中转服务器；个人登录凭据仅加密存放于本机 SD 卡的 `vault.fnx`。
 - **合规与免责**：本项目仅供个人学习、研究与自用，请遵守各音乐平台服务条款与当地版权法规，切勿用于任何商业用途或绕过付费版权限制。
 - **第三方许可证**：仓库及发布包中所使用的第三方开源组件均遵守各自原许可证（详见 `third_party/` 与发布包内 `licenses/` 目录）。
